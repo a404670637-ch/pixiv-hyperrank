@@ -1,0 +1,1368 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { QueryWorkerClient } from '../worker/worker-client';
+import type { WorkerStats } from '../worker/query.worker';
+import { getBlockedUsers, getColdRows, getCollections, getSnapshotData, getTask, putColdRows, putCollection, setBlockedUsers } from '../storage/repo';
+import {
+  DEFAULT_FILTER,
+  DEFAULT_SETTINGS,
+  collectionKeyOf,
+  type AuthState,
+  type CollectionKind,
+  type CollectionMeta,
+  type CollectionRef,
+  type EngineBMode,
+  type EngineKind,
+  type GalleryFilter,
+  type QueryResultLite,
+  type Settings,
+  type SyncAction,
+  type TaskCheckpoint,
+  type WorkColdRow,
+} from '../types';
+import { useVirtualGrid } from './use-virtual-grid';
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+const nf = new Intl.NumberFormat('zh-CN');
+
+function fmtNum(n: number | undefined | null): string {
+  return nf.format(Math.round(n ?? 0));
+}
+
+function fmtDate(sec: number): string {
+  if (!sec) return '—';
+  const d = new Date(sec * 1000);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+async function send<T = unknown>(msg: unknown): Promise<{ ok: boolean; data?: T; error?: string }> {
+  try {
+    const res = (await chrome.runtime.sendMessage(msg)) as { ok: boolean; data?: T; error?: string } | undefined;
+    return res ?? { ok: false, error: '扩展后台无响应' };
+  } catch (err) {
+    return { ok: false, error: (err as Error).message };
+  }
+}
+
+function loadFilter(): GalleryFilter {
+  try {
+    const raw = localStorage.getItem('hr:filter');
+    if (raw) return { ...DEFAULT_FILTER, ...(JSON.parse(raw) as Partial<GalleryFilter>) };
+  } catch {
+    // ignore
+  }
+  return { ...DEFAULT_FILTER };
+}
+
+function jstDateFromSec(sec: number): string {
+  return new Date((sec + 9 * 3600) * 1000).toISOString().slice(0, 10);
+}
+
+function upgradeThumb(url: string): string {
+  if (!url) return '';
+  // 缩略图形如 https://i.pximg.net/c/360x360_70/img-master/...，去掉裁剪段即原图
+  return url.replace(/\/c\/[^/]+\//, '/');
+}
+
+// ---------------------------------------------------------------------------
+// App
+// ---------------------------------------------------------------------------
+
+export function App() {
+  const workerRef = useRef<QueryWorkerClient | null>(null);
+
+  const [workerUp, setWorkerUp] = useState(false);
+  const [collections, setCollections] = useState<CollectionMeta[]>([]);
+  const [activeKey, setActiveKey] = useState<string | null>(null);
+  const [activeRef, setActiveRef] = useState<CollectionRef | null>(null);
+  const [stats, setStats] = useState<WorkerStats | null>(null);
+  const [result, setResult] = useState<QueryResultLite | null>(null);
+  const [queryMs, setQueryMs] = useState<number | null>(null);
+  const [filter, setFilter] = useState<GalleryFilter>(loadFilter);
+  const [task, setTask] = useState<TaskCheckpoint | null>(null);
+  const [auth, setAuth] = useState<AuthState>({ authorized: false, tokenHint: '', expiresAt: 0, source: null });
+  const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
+  const [blocked, setBlocked] = useState<number[]>([]);
+  const [engineChoice, setEngineChoice] = useState<EngineKind>('web');
+  const [bMode, setBMode] = useState<EngineBMode>('full');
+  const [busy, setBusy] = useState(false);
+  const [booting, setBooting] = useState(true);
+  const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
+  const [cacheVersion, setCacheVersion] = useState(0);
+  const [toast, setToastState] = useState<{ level: 'info' | 'warn' | 'error'; message: string } | null>(null);
+  const [showAuth, setShowAuth] = useState(false);
+  const [showAdd, setShowAdd] = useState(false);
+  const [oauthMsg, setOauthMsg] = useState('');
+  const [refreshToken, setRefreshToken] = useState('');
+  const [callbackUrl, setCallbackUrl] = useState('');
+  const [tagInclude, setTagInclude] = useState('');
+  const [tagExclude, setTagExclude] = useState('');
+  const [tagSummary, setTagSummary] = useState('');
+  const [addKind, setAddKind] = useState<CollectionKind>('tag');
+  const [addValue, setAddValue] = useState('');
+
+  const coldCache = useRef(new Map<number, WorkColdRow>());
+  const activeKeyRef = useRef<string | null>(null);
+  const filterRef = useRef(filter);
+  const blockedRef = useRef<number[]>([]);
+  const taskStatusRef = useRef<string>('');
+  const gridRef = useRef<HTMLDivElement | null>(null);
+
+  const toastTimer = useRef<number | null>(null);
+  const showToast = useCallback((level: 'info' | 'warn' | 'error', message: string) => {
+    setToastState({ level, message });
+    if (toastTimer.current) window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToastState(null), 4200);
+  }, []);
+
+  // ------------------------------------------------------------------ query
+  const runQuery = useCallback(
+    async (f: GalleryFilter, key: string | null = activeKeyRef.current) => {
+      const w = workerRef.current;
+      if (!w || !key) return;
+      try {
+        const started = performance.now();
+        const res = await w.query({ ...f, blockedUserIds: blockedRef.current });
+        setResult(res);
+        setQueryMs(res.elapsedMs);
+        setSelectedIndex(null);
+        void performance.now();
+        void started;
+      } catch (err) {
+        showToast('error', `查询失败：${(err as Error).message}`);
+      }
+    },
+    [showToast],
+  );
+
+  // ------------------------------------------------------------------ load
+  async function loadCollection(key: string): Promise<void> {
+    const w = workerRef.current;
+    if (!w) return;
+    setBusy(true);
+    activeKeyRef.current = key;
+    setActiveKey(key);
+    try {
+      const cols = await getCollections();
+      setCollections(cols);
+      const meta = cols.find((c) => c.key === key) ?? null;
+      const savedTask = await getTask(key).catch(() => undefined);
+      if (savedTask) {
+        setTask(savedTask);
+        taskStatusRef.current = savedTask.status;
+        setEngineChoice(savedTask.engine);
+        setBMode(savedTask.mode ?? 'full');
+      } else if (meta?.engines.includes('app')) {
+        setEngineChoice('app');
+      }
+      const snap = await getSnapshotData(key);
+      const st = await w.load({
+        snapshot: snap?.hot,
+        dict: snap?.dict,
+        index: snap?.index,
+        wal: snap?.wal,
+      });
+      setStats(st);
+      coldCache.current.clear();
+      setCacheVersion((v) => v + 1);
+      setResult(null);
+      filterRef.current = filter;
+      await runQuery(filter, key);
+    } catch (err) {
+      showToast('error', `载入失败：${(err as Error).message}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // ------------------------------------------------------------------ task
+  async function startTask(
+    col: CollectionRef,
+    engine: EngineKind,
+    action: SyncAction = 'smart',
+  ): Promise<void> {
+    let seed: { headTs: number; floorDate: string; topPids: number[] } | undefined;
+    if (engine === 'app') {
+      try {
+        const b = await workerRef.current?.boundary();
+        if (b && b.maxCreatedAt > 0) {
+          seed = { headTs: b.maxCreatedAt, floorDate: jstDateFromSec(b.minCreatedAt), topPids: b.topPids };
+        }
+      } catch {
+        // 空库或 worker 未就绪时忽略，引擎会走冷启动
+      }
+    }
+
+    const res = await send({
+      type: 'hr:start-task',
+      collection: col,
+      engine,
+      mode: engine === 'app' ? bMode : undefined,
+      action: engine === 'app' ? action : undefined,
+      seed,
+    });
+    if (!res.ok) {
+      showToast('error', res.error ?? '任务启动失败');
+      return;
+    }
+    const actionLabel = engine === 'app' ? ({ smart: '智能同步', top: '仅追新', backfill: '深挖历史', full: '完整重扫' }[action]) : '建库';
+    showToast('info', `已开始：${col.label}（${engine === 'app' ? '引擎 B' : '引擎 A'} · ${actionLabel}）`);
+    const key = collectionKeyOf(col);
+    activeKeyRef.current = key;
+    setActiveRef(col);
+    taskStatusRef.current = 'queued';
+    const list = await send<TaskCheckpoint[]>({ type: 'hr:get-tasks' });
+    if (list.ok && list.data) setTask(list.data.find((t) => t.key === key) ?? null);
+  }
+
+  async function control(action: 'pause' | 'resume' | 'cancel'): Promise<void> {
+    if (!activeKey) return;
+    const map = { pause: 'hr:pause-task', resume: 'hr:resume-task', cancel: 'hr:cancel-task' } as const;
+    const res = await send({ type: map[action], key: activeKey });
+    if (!res.ok) showToast('error', res.error ?? '操作失败');
+  }
+
+  /** 设置单集合上限覆盖：null=跟随全局，0=无上限 */
+  async function setCollectionCap(value: number | null): Promise<void> {
+    const key = activeKeyRef.current;
+    if (!key) return;
+    const meta = (await getCollections()).find((c) => c.key === key);
+    if (!meta) return;
+    await putCollection({ ...meta, maxWorksOverride: value, updatedAt: Date.now() });
+    await refreshCollections();
+  }
+
+  async function unlimitedAndResume(): Promise<void> {
+    await setCollectionCap(0);
+    await control('resume');
+  }
+
+  const cap = settings.maxWorksPerCollection;
+  const nextCap = cap <= 0 ? 0 : cap < 300_000 ? 300_000 : cap < 500_000 ? 500_000 : cap < 1_000_000 ? 1_000_000 : 0;
+
+  async function raiseCapAndResume(): Promise<void> {
+    if (nextCap > 0 && nextCap !== cap) {
+      setSettings((prev) => ({ ...prev, maxWorksPerCollection: nextCap }));
+      await send({ type: 'hr:save-settings', settings: { maxWorksPerCollection: nextCap } });
+    }
+    await control('resume');
+  }
+
+  // ------------------------------------------------------------------ bootstrap
+  useEffect(() => {
+    const worker = new QueryWorkerClient();
+    workerRef.current = worker;
+    setWorkerUp(true);
+    let disposed = false;
+
+    void (async () => {
+      const [cols, st, authState, blockedIds, tasks] = await Promise.all([
+        getCollections(),
+        send<Settings>({ type: 'hr:get-settings' }),
+        send<AuthState>({ type: 'hr:get-auth' }),
+        getBlockedUsers(),
+        send<TaskCheckpoint[]>({ type: 'hr:get-tasks' }),
+      ]);
+      if (disposed) return;
+      setCollections(cols);
+      if (st.ok && st.data) {
+        setSettings(st.data);
+        setEngineChoice(st.data.defaultEngine);
+      }
+      if (authState.ok && authState.data) setAuth(authState.data);
+      setBlocked(blockedIds);
+      blockedRef.current = blockedIds;
+
+      const p = new URLSearchParams(location.search);
+      const kind = p.get('kind') as CollectionKind | null;
+      const id = p.get('id');
+      const label = p.get('label') ?? id ?? '';
+      const engineParam = p.get('engine') as EngineKind | null;
+
+      if (kind && id) {
+        const col: CollectionRef = { kind, id, label: label || id };
+        setActiveRef(col);
+        const key = collectionKeyOf(col);
+        if (!disposed) {
+          // 先装载本地快照，Smart Sync 才能拿到覆盖带边界
+          await loadCollection(key);
+          await startTask(col, engineParam ?? (st.data?.defaultEngine ?? 'web'));
+          const list = await send<TaskCheckpoint[]>({ type: 'hr:get-tasks' });
+          if (!disposed && list.ok && list.data) {
+            const t = list.data.find((x) => x.key === key) ?? null;
+            setTask(t);
+            if (t) taskStatusRef.current = t.status;
+          }
+        }
+        history.replaceState(null, '', location.pathname);
+      } else if (cols[0]) {
+        setActiveRef({ kind: cols[0].kind, id: cols[0].id, label: cols[0].label });
+        await loadCollection(cols[0].key);
+        const t = (tasks.ok ? tasks.data : undefined)?.find((x) => x.key === cols[0].key);
+        if (t) {
+          setTask(t);
+          taskStatusRef.current = t.status;
+        }
+      }
+      if (!disposed) setBooting(false);
+    })();
+
+    const onMsg = (raw: unknown) => {
+      const msg = raw as { type?: string; task?: TaskCheckpoint; collection?: CollectionMeta; auth?: AuthState; status?: { message?: string } };
+      if (!msg || typeof msg.type !== 'string') return;
+      if (msg.type === 'hr:task-update' && msg.task) {
+        const t = msg.task;
+        if (t.key === activeKeyRef.current) {
+          setTask(t);
+          if (
+            (t.status === 'done' || t.status === 'cancelled' || t.status === 'paused') &&
+            taskStatusRef.current !== t.status
+          ) {
+            void loadCollection(t.key);
+          }
+          taskStatusRef.current = t.status;
+        }
+        void refreshCollections();
+      } else if (msg.type === 'hr:collection-update') {
+        void refreshCollections();
+      } else if (msg.type === 'hr:auth-update' && msg.auth) {
+        setAuth(msg.auth);
+      } else if (msg.type === 'hr:oauth-status') {
+        setOauthMsg(msg.status?.message ?? '');
+      } else if (msg.type === 'hr:toast') {
+        showToast('info', (msg as { message?: string }).message ?? '');
+      }
+    };
+    chrome.runtime.onMessage.addListener(onMsg);
+
+    return () => {
+      disposed = true;
+      chrome.runtime.onMessage.removeListener(onMsg);
+      worker.dispose();
+      workerRef.current = null;
+      setWorkerUp(false);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function refreshCollections(): Promise<void> {
+    const cols = await getCollections();
+    setCollections(cols);
+  }
+
+  // 切换集合时回到顶部
+  useEffect(() => {
+    if (gridRef.current) gridRef.current.scrollTop = 0;
+  }, [activeKey]);
+
+  // filter -> query
+  useEffect(() => {
+    filterRef.current = filter;
+    try {
+      localStorage.setItem('hr:filter', JSON.stringify(filter));
+    } catch {
+      // ignore
+    }
+    // 筛选条件变化后旧的滚动位置已无意义，回到顶部（压缩态尤其明显）
+    if (gridRef.current) gridRef.current.scrollTop = 0;
+    if (!stats || !activeKey) return;
+    const t = window.setTimeout(() => void runQuery(filter), 120);
+    return () => window.clearTimeout(t);
+  }, [filter, stats, activeKey, blocked, runQuery]);
+
+  // ------------------------------------------------------------------ tags
+  async function applyTagFilter(): Promise<void> {
+    const w = workerRef.current;
+    if (!w) return;
+    const mode = filter.tagMatchMode ?? 'contains';
+    const inc = tagInclude.split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean);
+    const exc = tagExclude.split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean);
+    const missing: string[] = [];
+    const notes: string[] = [];
+
+    const resolve = async (token: string): Promise<number[]> => {
+      if (mode === 'exact') {
+        const r = await w.resolveTags([token]);
+        if (r.ids.length === 0) missing.push(token);
+        return r.ids;
+      }
+      const r = await w.fuzzyTags(token, 200);
+      if (r.ids.length === 0) missing.push(token);
+      else {
+        notes.push(`“${token}” → ${r.ids.length} 个标签`);
+        if (r.ids.length >= 200) notes.push(`“${token}” 命中过多，已截断到 200 个标签`);
+      }
+      return r.ids;
+    };
+
+    const includeGroups: number[][] = [];
+    for (const token of inc) {
+      const ids = await resolve(token);
+      if (ids.length > 0) includeGroups.push(ids);
+    }
+    const excludeGroups: number[][] = [];
+    for (const token of exc) {
+      const ids = await resolve(token);
+      if (ids.length > 0) excludeGroups.push(ids);
+    }
+
+    if (missing.length) showToast('warn', `库内没有匹配的标签：${missing.join('、')}`);
+    setTagSummary(notes.join(' · '));
+    setFilter((f) => ({
+      ...f,
+      includeTagGroups: includeGroups,
+      excludeTagGroups: excludeGroups,
+      includeTagIds: [],
+      excludeTagIds: [],
+    }));
+  }
+
+  // ------------------------------------------------------------------ cold rows
+  const ensureRows = useCallback(async (start: number, end: number) => {
+    const res = result;
+    if (!res) return;
+    const ids = res.ids;
+    const missing: number[] = [];
+    for (let i = start; i < Math.min(end, ids.length); i++) {
+      const id = ids[i];
+      if (!coldCache.current.has(id)) missing.push(id);
+    }
+    if (missing.length === 0) return;
+    try {
+      const map = await getColdRows(missing);
+      for (const [id, row] of map) coldCache.current.set(id, row);
+      if (coldCache.current.size > 2200) {
+        const keys = [...coldCache.current.keys()];
+        for (let i = 0; i < keys.length - 1800; i++) coldCache.current.delete(keys[i]);
+      }
+      setCacheVersion((v) => v + 1);
+    } catch {
+      // 视口加载失败不致命，下一帧会重试
+    }
+  }, [result]);
+
+  // ------------------------------------------------------------------ actions
+  async function toggleBookmark(row: WorkColdRow): Promise<void> {
+    const next = !row.bookmarked;
+    const res = await send({ type: 'hr:bookmark', illustId: row.id, bookmarked: next });
+    if (!res.ok) {
+      showToast('error', res.error ?? '收藏失败');
+      if (!auth.authorized) setShowAuth(true);
+      return;
+    }
+    const updated: WorkColdRow = { ...row, bookmarked: next };
+    coldCache.current.set(row.id, updated);
+    await putColdRows([updated]);
+    await workerRef.current?.setBookmarked([row.id], next);
+    setCacheVersion((v) => v + 1);
+    showToast('info', next ? '已收藏' : '已取消收藏');
+    void runQuery(filter);
+  }
+
+  async function blockArtist(row: WorkColdRow): Promise<void> {
+    const next = [...new Set([...blockedRef.current, row.userId])];
+    await setBlockedUsers(next);
+    setBlocked(next);
+    blockedRef.current = next;
+    showToast('info', `已拉黑画师 ${row.userName || row.userId}`);
+    setSelectedIndex(null);
+  }
+
+  async function deleteCollection(key: string): Promise<void> {
+    const res = await send({ type: 'hr:delete-collection', key });
+    if (!res.ok) {
+      showToast('error', res.error ?? '删除失败');
+      return;
+    }
+    if (key === activeKeyRef.current) {
+      activeKeyRef.current = null;
+      setActiveKey(null);
+      setStats(null);
+      setResult(null);
+      setActiveRef(null);
+      setTask(null);
+    }
+    await refreshCollections();
+  }
+
+  // ------------------------------------------------------------------ derive
+  const selectedRow = useMemo(() => {
+    if (selectedIndex === null || !result) return null;
+    return coldCache.current.get(result.ids[selectedIndex]) ?? null;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedIndex, result, cacheVersion]);
+
+  const foldMap = useMemo(() => {
+    const m = new Map<number, number>();
+    if (result?.collapsed) for (const [uid, n] of result.collapsed) m.set(uid, n);
+    return m;
+  }, [result]);
+
+  const activeMeta = collections.find((c) => c.key === activeKey) ?? null;
+  const taskRunning = task?.status === 'running' || task?.status === 'queued';
+
+  // ------------------------------------------------------------------ render
+  return (
+    <div class="app">
+      <header class="topbar">
+        <div class="brand">
+          <span class="mark">⚡</span>
+          <span class="name">HyperRank</span>
+          <span class="sub">Pixiv local rank</span>
+        </div>
+
+        <div class="pill">
+          <span class="dot" style={activeRef ? 'background:#38c6ff' : ''} />
+          {activeRef ? `${activeRef.kind === 'tag' ? 'Tag' : '画师'} · ${activeRef.label}` : '未选择集合'}
+        </div>
+
+        <div class="top-spacer" />
+
+        {workerUp ? (
+          <span class="pill ok">
+            <span class="dot" />
+            本地引擎就绪
+          </span>
+        ) : null}
+        <button class={`pill ${auth.authorized ? 'ok' : ''}`} onClick={() => setShowAuth(true)} title="引擎 B 授权">
+          <span class="dot" />
+          {auth.authorized ? '引擎 B 已授权' : '引擎 B 未授权'}
+        </button>
+        <button class="btn primary" onClick={() => setShowAdd(true)}>
+          ＋ 新建建库
+        </button>
+      </header>
+
+      <div class="body">
+        <aside class="sidebar">
+          {/* collections */}
+          <section class="section">
+            <div class="section-title">
+              <span>集合</span>
+              <span class="count">{collections.length}</span>
+            </div>
+            <div class="coll-list">
+              {collections.length === 0 ? (
+                <div style="color:var(--dim);font-size:12px;padding:4px 2px">还没有集合，点右上角「新建建库」</div>
+              ) : (
+                collections.map((c) => (
+                  <div
+                    class={`coll ${c.key === activeKey ? 'active' : ''}`}
+                    key={c.key}
+                    onClick={() => {
+                      setActiveRef({ kind: c.kind, id: c.id, label: c.label });
+                      void loadCollection(c.key);
+                    }}
+                  >
+                    <div class="ico">{c.kind === 'tag' ? '#' : '👤'}</div>
+                    <div class="meta">
+                      <div class="label">{c.label}</div>
+                      <div class="sub">
+                        {fmtNum(c.count)} 条 · {c.engines.includes('app') ? 'A+B' : 'A'}
+                      </div>
+                    </div>
+                    <button
+                      class="x"
+                      title="删除集合（保留作品冷数据）"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void deleteCollection(c.key);
+                      }}
+                    >
+                      ✕
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </section>
+
+          {/* task */}
+          <section class="section">
+            <div class="section-title">
+              <span>建库任务</span>
+              <span class="count">{task?.status ?? '—'}</span>
+            </div>
+
+            <div class="seg">
+              <button class={engineChoice === 'web' ? 'on' : ''} onClick={() => setEngineChoice('web')}>
+                A · Web 快速
+              </button>
+              <button class={engineChoice === 'app' ? 'on' : ''} onClick={() => setEngineChoice('app')}>
+                B · App 全量
+              </button>
+            </div>
+
+            {engineChoice === 'app' ? (
+              <div class="field">
+                <span>B 模式</span>
+                <select
+                  class="select grow"
+                  value={bMode}
+                  onChange={(e) => setBMode((e.target as HTMLSelectElement).value as EngineBMode)}
+                >
+                  <option value="full">全量历史（慢，可断点续传）</option>
+                  <option value="essence">精华：桶 + 近 90 天</option>
+                </select>
+              </div>
+            ) : null}
+
+            <div class="field">
+              <span title="每个集合最多收录多少作品；触达上限会暂停并保留断点">数量上限</span>
+              <select
+                class="select grow"
+                value={String(settings.maxWorksPerCollection)}
+                onChange={(e) => {
+                  const v = Number((e.target as HTMLSelectElement).value);
+                  setSettings((prev) => ({ ...prev, maxWorksPerCollection: v }));
+                  void send({ type: 'hr:save-settings', settings: { maxWorksPerCollection: v } });
+                }}
+              >
+                <option value="100000">10 万</option>
+                <option value="300000">30 万</option>
+                <option value="500000">50 万</option>
+                <option value="1000000">100 万</option>
+                <option value="0">无上限</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <span title="单轮最多发多少次请求（含重试与探针）；用完会暂停并保留断点">每轮请求预算</span>
+              <select
+                class="select grow"
+                value={String(settings.maxRequestsPerRun)}
+                onChange={(e) => {
+                  const v = Number((e.target as HTMLSelectElement).value);
+                  setSettings((prev) => ({ ...prev, maxRequestsPerRun: v }));
+                  void send({ type: 'hr:save-settings', settings: { maxRequestsPerRun: v } });
+                }}
+              >
+                <option value="1000">1,000 次</option>
+                <option value="2500">2,500 次</option>
+                <option value="5000">5,000 次</option>
+                <option value="0">不限</option>
+              </select>
+            </div>
+
+            {activeKey ? (
+              <div class="field">
+                <span title="只影响当前集合；覆盖全局上限">本集合上限</span>
+                <select
+                  class="select grow"
+                  value={collections.find((c) => c.key === activeKey)?.maxWorksOverride == null
+                    ? ''
+                    : String(collections.find((c) => c.key === activeKey)?.maxWorksOverride)}
+                  onChange={(e) => {
+                    const raw = (e.target as HTMLSelectElement).value;
+                    void setCollectionCap(raw === '' ? null : Number(raw));
+                  }}
+                >
+                  <option value="">跟随全局（{cap > 0 ? fmtNum(cap) : '无上限'}）</option>
+                  <option value="100000">10 万</option>
+                  <option value="300000">30 万</option>
+                  <option value="500000">50 万</option>
+                  <option value="1000000">100 万</option>
+                  <option value="0">无上限</option>
+                </select>
+              </div>
+            ) : null}
+
+            {task ? (
+              <>
+                <div class="progress-wrap">
+                  <div class={`progress ${taskRunning ? 'indeterminate' : ''}`}>
+                    <i style={taskRunning ? '' : 'width:100%'} />
+                  </div>
+                  <span class="stat">
+                    <b>{fmtNum(task.stored)}</b>
+                    <span class="u">条</span>
+                  </span>
+                </div>
+                <div style="color:var(--muted);font-size:11.5px;line-height:1.5">
+                  {task.message ?? ''}
+                  {task.requests ? ` · 本轮 ${fmtNum(task.requests)} 请求` : ''}
+                  {task.rateLimitMs ? ` · 节流 ${task.rateLimitMs}ms` : ''}
+                  {task.cooldownMs ? ` · 冷却 ${Math.ceil(task.cooldownMs / 1000)}s` : ''}
+                </div>
+                {task.status === 'paused' && task.pauseReason === 'limit_reached' ? (
+                  <div class="row" style="gap:6px;flex-wrap:wrap">
+                    {nextCap > 0 ? (
+                      <button class="btn sm primary" onClick={() => void raiseCapAndResume()}>
+                        提高至 {fmtNum(nextCap)} 并继续
+                      </button>
+                    ) : null}
+                    <button class="btn sm" onClick={() => void unlimitedAndResume()}>
+                      本 Tag 无上限并继续
+                    </button>
+                  </div>
+                ) : null}
+                <div class="row">
+                  {task.status === 'running' || task.status === 'queued' ? (
+                    <>
+                      <button class="btn sm" onClick={() => void control('pause')}>暂停</button>
+                      <button class="btn sm danger" onClick={() => void control('cancel')}>取消</button>
+                    </>
+                  ) : task.status === 'paused' || task.status === 'error' || task.status === 'cancelled' ? (
+                    <>
+                      <button class="btn sm primary" onClick={() => void control('resume')}>
+                        继续
+                      </button>
+                      <button
+                        class="btn sm"
+                        onClick={() => activeRef && void startTask(activeRef, engineChoice, 'full')}
+                        title="清空连续覆盖带，从最新重新扫一遍（PID 去重）"
+                      >
+                        完整重扫
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        class="btn sm primary"
+                        onClick={() => activeRef && void startTask(activeRef, engineChoice, 'smart')}
+                        title="先补最新作品，再从已覆盖的最早日期继续往历史挖（不重扫中间）"
+                      >
+                        智能同步
+                      </button>
+                      <button
+                        class="btn sm"
+                        onClick={() => activeRef && void startTask(activeRef, engineChoice, 'top')}
+                        title="只从最新补到上次同步的位置，不深挖历史"
+                      >
+                        仅追新
+                      </button>
+                      <button
+                        class="btn sm ghost"
+                        onClick={() => activeRef && void startTask(activeRef, engineChoice, 'full')}
+                        title="清空连续覆盖带，从最新完整重扫（会重扫已入库页，慎用）"
+                      >
+                        完整重扫
+                      </button>
+                    </>
+                  )}
+                </div>
+              </>
+            ) : (
+              <button
+                class="btn primary"
+                disabled={!activeRef}
+                onClick={() => activeRef && void startTask(activeRef, engineChoice, 'smart')}
+              >
+                {activeRef ? '开始同步' : '先选择或新建集合'}
+              </button>
+            )}
+
+            {!auth.authorized && engineChoice === 'app' ? (
+              <div style="color:var(--warn);font-size:11.5px">引擎 B 需要先在右上角完成授权。</div>
+            ) : null}
+          </section>
+
+          {/* filters */}
+          <section class="section">
+            <div class="section-title">
+              <span>排序</span>
+            </div>
+            <select
+              class="select"
+              value={filter.sortMode}
+              onChange={(e) => setFilter((f) => ({ ...f, sortMode: (e.target as HTMLSelectElement).value as GalleryFilter['sortMode'] }))}
+            >
+              <option value="bookmarks">收藏数（绝对人气）</option>
+              <option value="views">浏览量</option>
+              <option value="date">投稿时间</option>
+              <option value="bayesian_rate">贝叶斯收藏转化率</option>
+              <option value="hot_decay">时间衰减近期爆发</option>
+            </select>
+            <div class="field">
+              <span>单画师折叠</span>
+              <select
+                class="select grow"
+                value={String(filter.maxPerArtist)}
+                onChange={(e) => setFilter((f) => ({ ...f, maxPerArtist: Number((e.target as HTMLSelectElement).value) }))}
+              >
+                <option value="0">不折叠</option>
+                <option value="1">每人 Top 1</option>
+                <option value="2">每人 Top 2</option>
+                <option value="3">每人 Top 3</option>
+              </select>
+            </div>
+          </section>
+
+          <section class="section">
+            <div class="section-title">
+              <span>筛选</span>
+            </div>
+            <label class="field">
+              <span>隐藏官方 AI</span>
+              <span
+                class={`switch ${filter.hideAI ? 'on' : ''}`}
+                onClick={() => setFilter((f) => ({ ...f, hideAI: !f.hideAI }))}
+              />
+            </label>
+            <label class="field">
+              <span>隐藏疑似 AI</span>
+              <span
+                class={`switch ${filter.hideSuspectedAI ? 'on' : ''}`}
+                onClick={() => setFilter((f) => ({ ...f, hideSuspectedAI: !f.hideSuspectedAI }))}
+              />
+            </label>
+            <label class="field">
+              <span>隐藏已收藏</span>
+              <span
+                class={`switch ${filter.hideBookmarked ? 'on' : ''}`}
+                onClick={() => setFilter((f) => ({ ...f, hideBookmarked: !f.hideBookmarked }))}
+              />
+            </label>
+            <label class="field">
+              <span>仅单图</span>
+              <span
+                class={`switch ${filter.singlePageOnly ? 'on' : ''}`}
+                onClick={() => setFilter((f) => ({ ...f, singlePageOnly: !f.singlePageOnly }))}
+              />
+            </label>
+
+            <div class="field">
+              <span>R18</span>
+              <select
+                class="select grow"
+                value={filter.r18Mode}
+                onChange={(e) => setFilter((f) => ({ ...f, r18Mode: (e.target as HTMLSelectElement).value as GalleryFilter['r18Mode'] }))}
+              >
+                <option value="all">全部</option>
+                <option value="safe">仅全年龄</option>
+                <option value="r18">仅 R18</option>
+              </select>
+            </div>
+            <div class="field">
+              <span>方向</span>
+              <select
+                class="select grow"
+                value={filter.orientation}
+                onChange={(e) =>
+                  setFilter((f) => ({ ...f, orientation: (e.target as HTMLSelectElement).value as GalleryFilter['orientation'] }))
+                }
+              >
+                <option value="all">不限</option>
+                <option value="landscape">横图</option>
+                <option value="portrait">竖图</option>
+                <option value="square">方图</option>
+              </select>
+            </div>
+            <div class="field">
+              <span>最低收藏</span>
+              <input
+                class="input grow"
+                type="number"
+                min={0}
+                value={filter.minBookmarks}
+                onInput={(e) => setFilter((f) => ({ ...f, minBookmarks: Number((e.target as HTMLInputElement).value) || 0 }))}
+              />
+            </div>
+            <div class="row">
+              <label class="field" style="flex:1">
+                <span>宽≥</span>
+                <input
+                  class="input"
+                  type="number"
+                  min={0}
+                  value={filter.minWidth}
+                  onInput={(e) => setFilter((f) => ({ ...f, minWidth: Number((e.target as HTMLInputElement).value) || 0 }))}
+                />
+              </label>
+              <label class="field" style="flex:1">
+                <span>高≥</span>
+                <input
+                  class="input"
+                  type="number"
+                  min={0}
+                  value={filter.minHeight}
+                  onInput={(e) => setFilter((f) => ({ ...f, minHeight: Number((e.target as HTMLInputElement).value) || 0 }))}
+                />
+              </label>
+            </div>
+            <div class="row">
+              <label class="field" style="flex:1">
+                <span>起</span>
+                <input
+                  class="input"
+                  type="date"
+                  value={filter.dateStart ? new Date(filter.dateStart * 1000).toISOString().slice(0, 10) : ''}
+                  onInput={(e) => {
+                    const v = (e.target as HTMLInputElement).value;
+                    setFilter((f) => ({ ...f, dateStart: v ? Math.floor(new Date(v).getTime() / 1000) : 0 }));
+                  }}
+                />
+              </label>
+              <label class="field" style="flex:1">
+                <span>止</span>
+                <input
+                  class="input"
+                  type="date"
+                  value={filter.dateEnd ? new Date(filter.dateEnd * 1000).toISOString().slice(0, 10) : ''}
+                  onInput={(e) => {
+                    const v = (e.target as HTMLInputElement).value;
+                    setFilter((f) => ({ ...f, dateEnd: v ? Math.floor(new Date(v).getTime() / 1000) + 86399 : 0 }));
+                  }}
+                />
+              </label>
+            </div>
+            <div class="seg">
+              <button
+                class={filter.tagMatchMode !== 'exact' ? 'on' : ''}
+                onClick={() => setFilter((f) => ({ ...f, tagMatchMode: 'contains' }))}
+                title="子串匹配：输入“足”会命中裸足/足裏/素足等所有包含“足”的标签"
+              >
+                包含匹配
+              </button>
+              <button
+                class={filter.tagMatchMode === 'exact' ? 'on' : ''}
+                onClick={() => setFilter((f) => ({ ...f, tagMatchMode: 'exact' }))}
+                title="只匹配同名标签"
+              >
+                精确匹配
+              </button>
+            </div>
+            <input
+              class="input"
+              placeholder={filter.tagMatchMode === 'exact' ? '包含标签（精确同名，空格分隔为 AND）' : '包含标签（子串匹配，空格分隔为 AND）'}
+              value={tagInclude}
+              onInput={(e) => setTagInclude((e.target as HTMLInputElement).value)}
+              onKeyDown={(e) => e.key === 'Enter' && void applyTagFilter()}
+            />
+            <input
+              class="input"
+              placeholder="排除标签（NOT）"
+              value={tagExclude}
+              onInput={(e) => setTagExclude((e.target as HTMLInputElement).value)}
+              onKeyDown={(e) => e.key === 'Enter' && void applyTagFilter()}
+            />
+            <button class="btn sm" onClick={() => void applyTagFilter()}>
+              应用标签筛选
+            </button>
+            {tagSummary ? <div style="color:var(--muted);font-size:11.5px">{tagSummary}</div> : null}
+          </section>
+
+          <section class="section">
+            <div class="section-title">
+              <span>运行状态</span>
+            </div>
+            <div class="field"><span>命中</span><b>{fmtNum(result?.totalMatched ?? 0)}</b></div>
+            <div class="field"><span>查询耗时</span><b>{queryMs === null ? '—' : `${queryMs.toFixed(2)} ms`}</b></div>
+            <div class="field"><span>标签字典</span><b>{fmtNum(stats?.tagCount ?? 0)}</b></div>
+            <div class="field">
+              <span>热索引</span>
+              <b>{stats ? `${(stats.hotBytes / 1024 / 1024).toFixed(1)} MB` : '—'}</b>
+            </div>
+            <div class="field"><span>已拉黑画师</span><b>{fmtNum(blocked.length)}</b></div>
+            <div class="row" style="margin-top:2px">
+              <button class="btn sm ghost" onClick={() => activeKey && void loadCollection(activeKey)} disabled={!activeKey || busy}>
+                刷新数据
+              </button>
+            </div>
+          </section>
+        </aside>
+
+        <main class="main">
+          <div class="statsbar">
+            <span class="stat accent">
+              <b>{fmtNum(result?.ids.length ?? 0)}</b>
+              <span class="u">件命中</span>
+            </span>
+            <span class="stat">
+              <b>{fmtNum(result?.totalMatched ?? 0)}</b>
+              <span class="u">折叠前</span>
+            </span>
+            {result?.collapsed?.length ? (
+              <span class="stat">
+                <b>{fmtNum(result.collapsed.length)}</b>
+                <span class="u">位画师被折叠</span>
+              </span>
+            ) : null}
+            {busy ? <span class="stat">载入中…</span> : null}
+            <div class="top-spacer" />
+            <span class="stat" style="color:var(--dim)">
+              <span class="kbd">←</span><span class="kbd">→</span> 浏览 · <span class="kbd">Enter</span> 详情 ·{' '}
+              <span class="kbd">Esc</span> 关闭
+            </span>
+          </div>
+
+          <div class="grid" ref={gridRef} onClick={() => setSelectedIndex(null)}>
+            {booting ? (
+              <div class="empty">
+                <div class="box">
+                  <div class="big">⚡</div>
+                  <h2>正在装载本地索引…</h2>
+                </div>
+              </div>
+            ) : !result || result.ids.length === 0 ? (
+              <div class="empty">
+                <div class="box">
+                  <div class="big">🗂️</div>
+                  <h2>{activeKey ? '这个集合还没有作品' : '从 Pixiv 标签页或左上角开始'}</h2>
+                  <p>
+                    {activeKey
+                      ? '任务可能刚刚启动：留在此页，进度会自动刷新。也可以先点右上角「新建建库」。'
+                      : '在 Pixiv 的 Tag / 画师主页点「⚡ HyperRank 排序」，或在这里新建一个建库任务。'}
+                  </p>
+                </div>
+              </div>
+            ) : (
+              <GridBody
+                result={result}
+                cache={coldCache.current}
+                version={cacheVersion}
+                selectedIndex={selectedIndex}
+                foldMap={foldMap}
+                containerRef={gridRef}
+                onVisible={(start, end) => void ensureRows(start, end)}
+                onOpen={(index) => {
+                  setSelectedIndex(index);
+                  void ensureRows(index, index + 1);
+                }}
+              />
+            )}
+          </div>
+        </main>
+      </div>
+
+      {selectedRow ? (
+        <DetailModal
+          row={selectedRow}
+          folded={foldMap.get(selectedRow.userId) ?? 0}
+          onClose={() => setSelectedIndex(null)}
+          onBookmark={() => void toggleBookmark(selectedRow)}
+          onBlock={() => void blockArtist(selectedRow)}
+        />
+      ) : null}
+
+      {showAuth ? (
+        <div class="mask" onClick={(e) => e.target === e.currentTarget && setShowAuth(false)}>
+          <div class="modal">
+            <h3>引擎 B · App API 授权</h3>
+            <p>
+              引擎 A 只复用浏览器 Cookie，能力受限；引擎 B 直连 Pixiv App API，能拿到精确收藏数/浏览量并突破 5000 条上限。
+            </p>
+            <div class="note">
+              <b>方式一：一键登录</b>
+              <br />
+              点击后会打开 Pixiv 官方登录页。登录成功后若浏览器跳到 <code>pixiv://account/login?code=…</code> 而无法打开，请把地址栏里那一整段 URL 粘贴到下面第二个输入框。
+            </div>
+            <div class="row">
+              <button
+                class="btn primary"
+                onClick={async () => {
+                  setOauthMsg('正在打开登录页…');
+                  const res = await send<{ url: string }>({ type: 'hr:start-oauth' });
+                  setOauthMsg(res.ok ? '已打开登录页，请完成登录' : res.error ?? '打开失败');
+                }}
+              >
+                打开 Pixiv 登录
+              </button>
+              {auth.authorized ? (
+                <button
+                  class="btn ghost"
+                  onClick={async () => {
+                    await send({ type: 'hr:logout' });
+                    setOauthMsg('已退出授权');
+                  }}
+                >
+                  退出授权
+                </button>
+              ) : null}
+            </div>
+            <input
+              class="input"
+              placeholder="粘贴回调 URL（pixiv://account/login?code=…）"
+              value={callbackUrl}
+              onInput={(e) => setCallbackUrl((e.target as HTMLInputElement).value)}
+            />
+            <button
+              class="btn sm"
+              onClick={async () => {
+                const res = await send({ type: 'hr:submit-callback', url: callbackUrl.trim() });
+                setOauthMsg(res.ok ? '已提交，正在换票…' : res.error ?? '提交失败');
+              }}
+            >
+              提交回调 URL
+            </button>
+            <div class="note">
+              <b>方式二：手动粘贴 refresh_token（最稳）</b>
+              <br />
+              如果你已经用其他工具拿到 refresh_token，直接粘贴到这里；扩展会先刷新一次验证有效性，再加密保存。
+            </div>
+            <input
+              class="input"
+              placeholder="refresh_token"
+              value={refreshToken}
+              onInput={(e) => setRefreshToken((e.target as HTMLInputElement).value)}
+            />
+            <div class="row">
+              <button
+                class="btn primary"
+                onClick={async () => {
+                  const res = await send({ type: 'hr:save-refresh-token', token: refreshToken.trim() });
+                  setOauthMsg(res.ok ? '授权成功' : res.error ?? '保存失败');
+                }}
+              >
+                保存 refresh_token
+              </button>
+              <button class="btn ghost" onClick={() => setShowAuth(false)}>关闭</button>
+            </div>
+            <div style="color:var(--muted);font-size:12px;min-height:18px">{oauthMsg}</div>
+            <div style="color:var(--dim);font-size:11.5px">
+              当前状态：{auth.authorized ? `已授权（…${auth.tokenHint}，${auth.source === 'manual' ? '手动' : 'OAuth'}）` : '未授权'}
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {showAdd ? (
+        <div class="mask" onClick={(e) => e.target === e.currentTarget && setShowAdd(false)}>
+          <div class="modal" style="width:min(520px,92vw)">
+            <h3>新建建库</h3>
+            <p>输入 Pixiv 标签或画师 ID。大 Tag 建议直接选引擎 B（需要授权）。</p>
+            <div class="seg">
+              <button class={addKind === 'tag' ? 'on' : ''} onClick={() => setAddKind('tag')}>Tag</button>
+              <button class={addKind === 'artist' ? 'on' : ''} onClick={() => setAddKind('artist')}>画师 ID</button>
+            </div>
+            <input
+              class="input"
+              placeholder={addKind === 'tag' ? '例如：原神、Blue Archive' : '例如：12345678'}
+              value={addValue}
+              onInput={(e) => setAddValue((e.target as HTMLInputElement).value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void doAdd();
+              }}
+            />
+            {engineChoice === 'app' ? (
+              <div class="field">
+                <span>B 模式</span>
+                <select
+                  class="select grow"
+                  value={bMode}
+                  onChange={(e) => setBMode((e.target as HTMLSelectElement).value as EngineBMode)}
+                >
+                  <option value="full">全量历史（慢，可断点续传）</option>
+                  <option value="essence">精华：桶 + 近 90 天</option>
+                </select>
+              </div>
+            ) : null}
+            <div class="note">
+              当前引擎：<b>{engineChoice === 'app' ? `B · App API（${bMode === 'essence' ? '精华：桶 + 近 90 天' : '全量历史'}）` : 'A · Web 快速'}</b>
+              。可以稍后在左侧切换。引擎 A 需要浏览器里已登录 www.pixiv.net；引擎 B 需要先授权。
+            </div>
+            <div class="row">
+              <button class="btn primary" onClick={() => void doAdd()} disabled={!addValue.trim()}>
+                开始建库
+              </button>
+              <button class="btn ghost" onClick={() => setShowAdd(false)}>取消</button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {toast ? <div class={`toast ${toast.level === 'error' ? 'err' : toast.level === 'warn' ? 'warn' : ''}`}>{toast.message}</div> : null}
+    </div>
+  );
+
+  async function doAdd(): Promise<void> {
+    const raw = addValue.trim();
+    if (!raw) return;
+    let col: CollectionRef;
+    if (addKind === 'artist') {
+      if (!/^\d+$/.test(raw)) {
+        showToast('error', '画师 ID 必须是数字');
+        return;
+      }
+      col = { kind: 'artist', id: raw, label: `画师 ${raw}` };
+    } else {
+      col = { kind: 'tag', id: raw, label: raw };
+    }
+    setShowAdd(false);
+    setAddValue('');
+    setActiveRef(col);
+    const key = collectionKeyOf(col);
+    await loadCollection(key);
+    await startTask(col, engineChoice, engineChoice === 'app' ? 'smart' : 'full');
+    const list = await send<TaskCheckpoint[]>({ type: 'hr:get-tasks' });
+    if (list.ok && list.data) {
+      const t = list.data.find((x) => x.key === key) ?? null;
+      setTask(t);
+      taskStatusRef.current = t?.status ?? '';
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Virtual grid body
+// ---------------------------------------------------------------------------
+
+interface GridProps {
+  result: QueryResultLite;
+  cache: Map<number, WorkColdRow>;
+  version: number;
+  selectedIndex: number | null;
+  foldMap: Map<number, number>;
+  containerRef: { current: HTMLDivElement | null };
+  onVisible: (start: number, end: number) => void;
+  onOpen: (index: number) => void;
+}
+
+function GridBody(props: GridProps) {
+  const { result, cache, selectedIndex, foldMap, containerRef, onVisible, onOpen } = props;
+  const vg = useVirtualGrid(result.ids.length, containerRef as never);
+
+  useEffect(() => {
+    onVisible(vg.startIndex, vg.endIndex);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [vg.startIndex, vg.endIndex, result]);
+
+  useEffect(() => {
+    if (selectedIndex !== null) vg.scrollToIndex(selectedIndex);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedIndex]);
+
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => {
+      const el = e.target as HTMLElement | null;
+      if (el && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return;
+      if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        const next = Math.min(result.ids.length - 1, (selectedIndex ?? -1) + 1);
+        onOpen(next);
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        const prev = Math.max(0, (selectedIndex ?? 1) - 1);
+        onOpen(prev);
+      } else if (e.key === 'Enter' && selectedIndex !== null) {
+        const id = result.ids[selectedIndex];
+        window.open(`https://www.pixiv.net/artworks/${id}`, '_blank', 'noopener');
+      }
+    };
+    window.addEventListener('keydown', handler);
+    return () => window.removeEventListener('keydown', handler);
+  }, [selectedIndex, result, onOpen]);
+
+  return (
+    <div class="grid-inner" style={{ height: `${vg.totalHeight}px` }}>
+      {vg.slots.map((slot) => {
+        const id = result.ids[slot.index];
+        const row = cache.get(id);
+        return (
+          <Card
+            key={id}
+            slot={slot}
+            row={row}
+            imgH={vg.imgH}
+            selected={selectedIndex === slot.index}
+            folded={row ? foldMap.get(row.userId) ?? 0 : 0}
+            onOpen={() => onOpen(slot.index)}
+          />
+        );
+      })}
+    </div>
+  );
+}
+
+function Card(props: {
+  slot: { index: number; x: number; y: number; w: number; h: number };
+  row: WorkColdRow | undefined;
+  imgH: number;
+  selected: boolean;
+  folded: number;
+  onOpen: () => void;
+}) {
+  const { slot, row, imgH, selected, folded, onOpen } = props;
+  return (
+    <div
+      class={`card ${selected ? 'selected' : ''}`}
+      style={`left:${slot.x}px;top:${slot.y}px;width:${slot.w}px;height:${slot.h}px`}
+      onClick={(e) => {
+        e.stopPropagation();
+        onOpen();
+      }}
+    >
+      <div class="thumb" style={`height:${imgH}px`}>
+        {row ? (
+          row.thumbUrl ? (
+            <img src={row.thumbUrl} loading="lazy" decoding="async" draggable={false} alt="" />
+          ) : (
+            <div class="ph">NO IMAGE</div>
+          )
+        ) : (
+          <div class="skel" />
+        )}
+        <div class="badges">
+          {row?.isAI ? <span class="badge ai">AI</span> : null}
+          {row?.suspectedAI ? <span class="badge ai">疑似AI</span> : null}
+          {row && row.xRestrict > 0 ? <span class="badge r18">R18</span> : null}
+          {row && row.pageCount > 1 ? <span class="badge">多图</span> : null}
+        </div>
+        {folded > 0 ? <div class="foldnum">+{folded} 同画师</div> : null}
+      </div>
+      <div class="meta">
+        <div class="title">{row?.title ?? '加载中…'}</div>
+        <div class="sub">
+          <span class="artist">{row?.userName ?? ''}</span>
+          <span class="bm">♥ {row ? fmtNum(row.bookmarks) : '—'}</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Detail modal
+// ---------------------------------------------------------------------------
+
+function DetailModal(props: {
+  row: WorkColdRow;
+  folded: number;
+  onClose: () => void;
+  onBookmark: () => void;
+  onBlock: () => void;
+}) {
+  const { row, folded, onClose, onBookmark, onBlock } = props;
+  const src = upgradeThumb(row.thumbUrl);
+  return (
+    <div class="mask" onClick={(e) => e.target === e.currentTarget && onClose()}>
+      <div class="detail">
+        <div class="view">{src ? <img src={src} alt="" /> : <div class="ph">NO IMAGE</div>}</div>
+        <div class="info">
+          <h3>{row.title}</h3>
+          <div class="kv">
+            <span>画师：<b>{row.userName || row.userId}</b></span>
+            <span>收藏：<b>♥ {fmtNum(row.bookmarks)}</b>{row.views ? ` · 浏览 ${fmtNum(row.views)}` : ''}</span>
+            <span>投稿：<b>{fmtDate(row.createdAt)}</b> · {row.width}×{row.height}</span>
+            <span>
+              类型：<b>{row.illustType === 2 ? '动图' : row.illustType === 1 ? '漫画' : '插画'}</b>
+              {row.pageCount > 1 ? ` · ${row.pageCount} 页` : ''}
+            </span>
+            {folded > 0 ? <span>该画师在本集合还有 <b>{folded}</b> 件被折叠</span> : null}
+            {row.isAI ? <span style="color:#ffd0a3">官方标记为 AI 作品</span> : null}
+            {row.suspectedAI ? <span style="color:#ffd0a3">启发式判定疑似 AI</span> : null}
+          </div>
+          <div class="actions">
+            <button class="btn primary" onClick={() => window.open(`https://www.pixiv.net/artworks/${row.id}`, '_blank', 'noopener')}>
+              打开 Pixiv
+            </button>
+            <button class="btn" onClick={onBookmark}>
+              {row.bookmarked ? '取消收藏' : '收藏'}
+            </button>
+            <button class="btn danger" onClick={onBlock}>
+              拉黑画师
+            </button>
+            <button class="btn ghost" onClick={onClose}>
+              关闭
+            </button>
+          </div>
+          <div style="color:var(--dim);font-size:11px">
+            PID {row.id} · 快捷键 ← → 切换，Enter 打开，Esc 关闭
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

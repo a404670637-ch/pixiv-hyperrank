@@ -1,0 +1,72 @@
+{
+  "manifest_version": 3,
+  "name": "Pixiv HyperRank",
+  "version": "1.7.0",
+  "description": "免会员双引擎 Pixiv 本地极速人气排序与十万级私人图库",
+  "minimum_chrome_version": "116",
+  "permissions": [
+    "storage",
+    "unlimitedStorage",
+    "offscreen",
+    "declarativeNetRequest",
+    "tabs",
+    "notifications",
+    "alarms",
+    "webNavigation",
+    "scripting",
+    "webRequest"
+  ],
+  "host_permissions": [
+    "https://www.pixiv.net/*",
+    "https://accounts.pixiv.net/*",
+    "https://app-api.pixiv.net/*",
+    "https://oauth.secure.pixiv.net/*",
+    "https://i.pximg.net/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "打开 Pixiv HyperRank 本地画廊",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.pixiv.net/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://app-api.pixiv.net/web/v1/*"
+      ],
+      "js": [
+        "oauth-fallback.js"
+      ],
+      "run_at": "document_start"
+    }
+  ],
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "pixiv_headers",
+        "enabled": true,
+        "path": "dnr-rules.json"
+      }
+    ]
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

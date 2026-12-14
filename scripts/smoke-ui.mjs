@@ -1,0 +1,238 @@
+// UI 端到端冒烟：往扩展的 IndexedDB 里塞一个 500 条的假快照，
+// 重新打开 gallery，验证 Worker 载入、查询、虚拟网格与卡片渲染都正常。
+import { spawn } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+
+const CHROME = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
+const DIST = resolve('dist');
+const PORT = 9334;
+const profile = mkdtempSync(join(tmpdir(), 'hr-ui-'));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+setTimeout(() => { console.error('[ui-smoke] 看门狗超时'); process.exit(2); }, 100000).unref();
+
+const chrome = spawn(CHROME, [
+  '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
+  '--disable-background-networking', '--enable-unsafe-extension-debugging',
+  `--user-data-dir=${profile}`, `--remote-debugging-port=${PORT}`, 'about:blank',
+], { stdio: 'ignore' });
+
+function connect(url) {
+  return new Promise((res, rej) => {
+    const ws = new WebSocket(url);
+    const pending = new Map();
+    const listeners = [];
+    let seq = 0;
+    ws.onmessage = (ev) => {
+      const m = JSON.parse(ev.data);
+      if (m.method) for (const fn of listeners) fn(m);
+      if (m.id && pending.has(m.id)) {
+        const p = pending.get(m.id);
+        pending.delete(m.id);
+        if (m.error) p.j(new Error(m.error.message));
+        else p.r(m.result);
+      }
+    };
+    ws.onopen = () => res({
+      send(method, params = {}) {
+        const id = ++seq;
+        return new Promise((r, j) => {
+          pending.set(id, { r, j });
+          ws.send(JSON.stringify({ id, method, params }));
+        });
+      },
+      onEvent(fn) { listeners.push(fn); },
+      close() { ws.close(); },
+    });
+    ws.onerror = () => rej(new Error('websocket error'));
+  });
+}
+
+async function list() {
+  const r = await fetch(`http://127.0.0.1:${PORT}/json/list`);
+  return r.json();
+}
+
+async function waitFor(fn, ms, label) {
+  const t0 = Date.now();
+  let last;
+  while (Date.now() - t0 < ms) {
+    try { const v = await fn(); if (v) return v; } catch (e) { last = e; }
+    await sleep(300);
+  }
+  throw new Error(`timeout: ${label}${last ? ` (${last.message})` : ''}`);
+}
+
+const seedScript = `(async () => {
+  const N = 500;
+  const ids = new Uint32Array(N), users = new Uint32Array(N), bm = new Uint32Array(N);
+  const views = new Uint32Array(N), created = new Uint32Array(N);
+  const w = new Uint16Array(N), h = new Uint16Array(N), pc = new Uint16Array(N), flags = new Uint8Array(N);
+  const now = Math.floor(Date.now() / 1000);
+  for (let i = 0; i < N; i++) {
+    ids[i] = 900000 + i; users[i] = 1 + (i % 20); bm[i] = (i * 37) % 5000;
+    views[i] = bm[i] * 9 + 100; created[i] = now - i * 3600;
+    w[i] = 800 + (i % 4) * 100; h[i] = 600 + (i % 3) * 200; pc[i] = i % 5 === 0 ? 12 : 1;
+    flags[i] = (i % 17 === 0 ? 1 : 0) | (i % 23 === 0 ? 4 : 0) | (i % 11 === 0 ? 8 : 0);
+  }
+  const snap = new ArrayBuffer(12 + N * 28);
+  const hdr = new Uint32Array(snap, 0, 3); hdr[0] = 0x50585343; hdr[1] = 1; hdr[2] = N;
+  let off = 12;
+  for (const arr of [ids, users, bm, views, created]) { new Uint32Array(snap, off, N).set(arr); off += N * 4; }
+  for (const arr of [w, h, pc]) { new Uint16Array(snap, off, N).set(arr); off += N * 2; }
+  new Uint8Array(snap, off, N).set(flags);
+
+  const enc = new TextEncoder();
+  const names = ['demo', 'even', 'odd'];
+  let dbytes = 12; for (const n of names) dbytes += 4 + enc.encode(n).length;
+  const dict = new ArrayBuffer(dbytes);
+  const dh = new Uint32Array(dict, 0, 3); dh[0] = 0x50585444; dh[1] = 1; dh[2] = names.length;
+  let doff = 12;
+  for (const n of names) { const e = enc.encode(n); new DataView(dict).setUint32(doff, e.length, true); doff += 4; new Uint8Array(dict, doff, e.length).set(e); doff += e.length; }
+
+  const lists = [Array.from({length:N},(_,i)=>i), Array.from({length:N},(_,i)=>i).filter(i=>i%2===0), Array.from({length:N},(_,i)=>i).filter(i=>i%2===1)];
+  let ibytes = 12; for (const l of lists) ibytes += 8 + l.length * 4;
+  const idx = new ArrayBuffer(ibytes);
+  const ih = new Uint32Array(idx, 0, 3); ih[0] = 0x50585449; ih[1] = 1; ih[2] = lists.length;
+  const iu = new Uint32Array(idx); let cur = 3;
+  lists.forEach((l, t) => { iu[cur++] = t; iu[cur++] = l.length; iu.set(l, cur); cur += l.length; });
+
+  // 50 条只存在于 WAL 的增量（测试快照+WAL 回放路径）
+  const WALN = 50;
+  const walRows = [];
+  let walBytes = 12;
+  for (let k = 0; k < WALN; k++) {
+    const tags = [{ name: 'demo', aliases: ['演示'] }, { name: k % 2 === 0 ? 'even' : 'odd', aliases: [] }];
+    let sz = 29;
+    for (const t of tags) { sz += 2 + enc.encode(t.name).length + 1; for (const a of t.aliases) sz += 2 + enc.encode(a).length; }
+    walBytes += sz;
+    walRows.push({ id: 900500 + k, userId: 1 + (k % 20), bm: 90000 + k * 3, views: (90000 + k * 3) * 9,
+      created: now - (N + k) * 3600, w: 1200, h: 900, pc: 1, flags: 0, tags });
+  }
+  const wal = new ArrayBuffer(walBytes);
+  const wdv = new DataView(wal);
+  const wh = new Uint32Array(wal, 0, 3); wh[0] = 0x5058574c; wh[1] = 1; wh[2] = WALN;
+  let wo = 12;
+  for (const r of walRows) {
+    wdv.setUint32(wo, r.id, true); wo += 4;
+    wdv.setUint32(wo, r.userId, true); wo += 4;
+    wdv.setUint32(wo, r.bm, true); wo += 4;
+    wdv.setUint32(wo, r.views, true); wo += 4;
+    wdv.setUint32(wo, r.created, true); wo += 4;
+    wdv.setUint16(wo, r.w, true); wo += 2;
+    wdv.setUint16(wo, r.h, true); wo += 2;
+    wdv.setUint16(wo, r.pc, true); wo += 2;
+    wdv.setUint8(wo, r.flags); wo += 1;
+    wdv.setUint16(wo, r.tags.length, true); wo += 2;
+    for (const t of r.tags) {
+      const nb = enc.encode(t.name); wdv.setUint16(wo, nb.length, true); wo += 2;
+      new Uint8Array(wal, wo, nb.length).set(nb); wo += nb.length;
+      wdv.setUint8(wo, t.aliases.length); wo += 1;
+      for (const a of t.aliases) {
+        const ab = enc.encode(a); wdv.setUint16(wo, ab.length, true); wo += 2;
+        new Uint8Array(wal, wo, ab.length).set(ab); wo += ab.length;
+      }
+    }
+  }
+
+  const db = await new Promise((res, rej) => { const r = indexedDB.open('pixiv-hyperrank'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+  const tx = db.transaction(['snapshot_parts','wal','works_cold','collections','tasks'], 'readwrite');
+  const sp = tx.objectStore('snapshot_parts');
+  const nowMs = Date.now();
+  sp.put({ key:'tag:demo|hot', collectionKey:'tag:demo', part:'hot', data:snap, updatedAt:nowMs });
+  sp.put({ key:'tag:demo|dict', collectionKey:'tag:demo', part:'dict', data:dict, updatedAt:nowMs });
+  sp.put({ key:'tag:demo|index', collectionKey:'tag:demo', part:'index', data:idx, updatedAt:nowMs });
+  sp.put({ key:'tag:demo|meta', collectionKey:'tag:demo', part:'meta', count:N, engines:['web'], updatedAt:nowMs });
+  tx.objectStore('wal').add({ collectionKey:'tag:demo', data:wal, count:WALN, createdAt:nowMs });
+  const cold = tx.objectStore('works_cold');
+  for (let i = 0; i < N; i++) {
+    cold.put({ id:ids[i], userId:users[i], userName:'artist'+(users[i]%20), title:'测试作品 '+i,
+      thumbUrl:'', width:w[i], height:h[i], pageCount:pc[i], illustType:0, xRestrict:(flags[i]&4)?1:0,
+      isAI:!!(flags[i]&1), suspectedAI:false, bookmarked:!!(flags[i]&8), createdAt:created[i],
+      bookmarks:bm[i], views:views[i], tagIds:[0, (i%2===0)?1:2] });
+  }
+  for (let k = 0; k < WALN; k++) {
+    const r = walRows[k];
+    cold.put({ id:r.id, userId:r.userId, userName:'artist'+(r.userId%20), title:'增量作品 '+r.id,
+      thumbUrl:'', width:r.w, height:r.h, pageCount:r.pc, illustType:0, xRestrict:0,
+      isAI:false, suspectedAI:false, bookmarked:false, createdAt:r.created,
+      bookmarks:r.bm, views:r.views, tagIds:[0, (k%2===0)?1:2] });
+  }
+  tx.objectStore('collections').put({ key:'tag:demo', kind:'tag', id:'demo', label:'Demo', count:N+WALN, engines:['web'], updatedAt:nowMs });
+  tx.objectStore('tasks').put({ key:'tag:demo', kind:'tag', id:'demo', label:'Demo', engine:'app', status:'paused', stage:'listing',
+    cursorDate:'2018-01-01', offset:0, scanned:0, stored:N+WALN, lastTopPid:0, startedAt:nowMs, updatedAt:nowMs,
+    message:'已达集合上限 300,000 条（库内 550）', pauseReason:'limit_reached' });
+  await new Promise((res, rej) => { tx.oncomplete = res; tx.onerror = () => rej(tx.error); });
+  db.close();
+  return 'seeded';
+})().catch((e) => ({ error: String((e && e.stack) || e) }))`;
+
+try {
+  console.log('[step] 启动 Chrome');
+  const version = await waitFor(async () => { try { return await (await fetch(`http://127.0.0.1:${PORT}/json/version`)).json(); } catch { return null; } }, 15000, 'cdp');
+  console.log('[step] CDP 就绪', version['Browser']);
+  const browser = await connect(version.webSocketDebuggerUrl);
+  console.log('[step] 已连接浏览器');
+  const { id: extId } = await browser.send('Extensions.loadUnpacked', { path: DIST });
+  console.log('[step] 扩展已加载', extId);
+
+  console.log('[step] 打开 gallery');
+  const target = await browser.send('Target.createTarget', { url: `chrome-extension://${extId}/gallery.html` });
+  const t = await waitFor(async () => (await list()).find((x) => x.id === target.targetId), 10000, 'page');
+  const page = await connect(t.webSocketDebuggerUrl);
+  const errs = [];
+  page.onEvent((m) => {
+    if (m.method === 'Runtime.exceptionThrown') errs.push(m.params.exceptionDetails.text + ' ' + (m.params.exceptionDetails.exception?.description ?? ''));
+  });
+  await page.send('Runtime.enable');
+  await sleep(1200);
+
+  console.log('[step] 注入种子数据…');
+  const seed = await page.send('Runtime.evaluate', { expression: seedScript, awaitPromise: true, returnByValue: true });
+  console.log('[seed]', JSON.stringify(seed.result.value), seed.exceptionDetails?.text ?? '');
+
+  // 重新加载，让 gallery 读取 IDB
+  await page.send('Page.enable');
+  await page.send('Page.reload');
+  await sleep(1600);
+
+  const check = await page.send('Runtime.evaluate', {
+    expression: `JSON.stringify({
+      cards: document.querySelectorAll('.card').length,
+      bodyHasDemo: document.body.innerText.includes('Demo'),
+      hittest: document.body.innerText.includes('550'),
+      hasLimitUi: document.body.innerText.includes('本 Tag 无上限并继续'),
+      firstTitle: document.querySelector('.card .title')?.textContent ?? '',
+      hasSkel: !!document.querySelector('.skel'),
+      text: document.body.innerText.slice(0, 260)
+    })`,
+    returnByValue: true,
+  });
+  console.log('[check]', check.result.value);
+
+  const stats = await page.send('Runtime.evaluate', {
+    expression: `JSON.stringify({ cards: document.querySelectorAll('.card').length, img: document.querySelectorAll('.card img').length })`,
+    returnByValue: true,
+  });
+  console.log('[stats]', stats.result.value);
+  console.log('[exceptions]', errs.length ? errs.join(' | ') : 'none');
+
+  const parsed = JSON.parse(check.result.value);
+  const walVisible = String(parsed.firstTitle).startsWith('增量作品');
+  const ok = parsed.cards > 5 && parsed.bodyHasDemo && parsed.hittest && walVisible && parsed.hasLimitUi && errs.length === 0;
+  console.log('[wal-visible]', walVisible);
+  console.log(ok ? '\nUI 冒烟通过' : '\nUI 冒烟失败');
+  process.exitCode = ok ? 0 : 1;
+  page.close();
+  await browser.send('Browser.close').catch(() => undefined);
+} catch (err) {
+  console.error('[ui-smoke] 失败:', err.message);
+  process.exitCode = 1;
+} finally {
+  await sleep(300);
+  chrome.kill();
+  await sleep(500);
+  try { rmSync(profile, { recursive: true, force: true }); } catch {}
+  process.exit(process.exitCode ?? 0);
+}

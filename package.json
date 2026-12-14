@@ -1,0 +1,29 @@
+{
+  "name": "pixiv-hyperrank",
+  "private": true,
+  "version": "1.7.0",
+  "description": "Pixiv HyperRank — 免会员双引擎 Pixiv 本地极速人气排序与十万级私人图库",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build && node scripts/build-content.mjs && node scripts/postbuild-check.mjs",
+    "build:all": "npm run build",
+    "test": "vitest run",
+    "test:bench": "vitest run tests/columnar-engine.test.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "smoke": "node scripts/smoke-test.mjs",
+    "smoke:ui": "node scripts/smoke-ui.mjs"
+  },
+  "dependencies": {
+    "idb": "^8.0.4",
+    "preact": "^10.29.8"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.332",
+    "@types/node": "^22.10.0",
+    "esbuild": "^0.25.0",
+    "typescript": "~5.9.3",
+    "vite": "^7.3.8",
+    "vitest": "^3.2.7"
+  }
+}
