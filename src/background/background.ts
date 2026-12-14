@@ -63,6 +63,7 @@ async function openGallery(collection?: CollectionRef, engine?: EngineKind): Pro
     url.searchParams.set('kind', collection.kind);
     url.searchParams.set('id', collection.id);
     url.searchParams.set('label', collection.label);
+    if (collection.searchTarget) url.searchParams.set('target', collection.searchTarget);
   }
   if (engine) url.searchParams.set('engine', engine);
 
@@ -126,15 +127,19 @@ let relayTabId: number | null = null;
 
 async function findPixivTab(): Promise<number | null> {
   const tabs = await chrome.tabs.query({ url: 'https://www.pixiv.net/*' });
-  const visible = tabs.find((t) => t.id !== undefined);
-  return visible?.id ?? null;
+  // discarded / frozen 的标签页无法注入脚本或建立消息通道，直接跳过
+  const usable = tabs.find(
+    (t) => t.id !== undefined && !t.discarded && !(t as chrome.tabs.Tab & { frozen?: boolean }).frozen,
+  );
+  return usable?.id ?? null;
 }
 
 async function ensurePixivTab(): Promise<number> {
   if (relayTabId !== null) {
     try {
-      await chrome.tabs.get(relayTabId);
-      return relayTabId;
+      const t = await chrome.tabs.get(relayTabId);
+      if (t.discarded || (t as chrome.tabs.Tab & { frozen?: boolean }).frozen) relayTabId = null;
+      else return relayTabId;
     } catch {
       relayTabId = null;
     }
@@ -170,6 +175,7 @@ async function relayToPage(path: string, init?: { method?: string; body?: string
 }> {
   const tabId = await ensurePixivTab();
   let injected = false;
+  let injectError = '';
   for (let i = 0; i < 6; i++) {
     try {
       const res = (await chrome.tabs.sendMessage(tabId, { __hyperrank: 'relay', path, init })) as
@@ -181,12 +187,20 @@ async function relayToPage(path: string, init?: { method?: string; body?: string
       if (!injected && i >= 1) {
         injected = true;
         try {
-          await chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] });
-        } catch {
-          // 注入失败继续重试
+          await chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'], world: 'ISOLATED' });
+        } catch (e) {
+          injectError = (e as Error)?.message ?? String(e);
         }
       }
-      if (i === 5) return { ok: false, status: 0, text: '', error: (err as Error).message };
+      if (i === 5) {
+        const msg = (err as Error).message;
+        return {
+          ok: false,
+          status: 0,
+          text: '',
+          error: injectError ? `${msg}（注入 content.js 失败：${injectError}）` : msg,
+        };
+      }
     }
     await sleep(300);
   }
@@ -355,6 +369,7 @@ async function startTask(
   const nextMode: EngineBMode = opts.mode ?? existing?.mode ?? 'full';
   const modeChanged = existing ? nextMode !== (existing.mode ?? 'full') : false;
   const action: SyncAction = opts.action ?? existing?.syncAction ?? (opts.rescan ? 'full' : 'smart');
+  const searchTarget = collection.searchTarget ?? existing?.searchTarget ?? 'partial';
   const seed = opts.seed;
 
   const seedFields = seed
@@ -378,6 +393,7 @@ async function startTask(
       id: collection.id,
       label: collection.label,
       engine,
+      searchTarget,
       mode: nextMode,
       syncAction: action,
       phase: action === 'backfill' || action === 'full' ? 'backfill' : 'top',
@@ -402,6 +418,7 @@ async function startTask(
     task = {
       ...existing,
       engine,
+      searchTarget,
       mode: nextMode,
       syncAction: 'full',
       phase: 'backfill',
@@ -427,6 +444,7 @@ async function startTask(
     task = {
       ...existing,
       engine,
+      searchTarget,
       mode: nextMode,
       ...seedFields,
       incremental: false,
@@ -441,6 +459,7 @@ async function startTask(
     task = {
       ...existing,
       engine,
+      searchTarget,
       mode: nextMode,
       syncAction: action,
       phase,

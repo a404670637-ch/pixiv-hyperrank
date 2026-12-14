@@ -1,6 +1,6 @@
 // 双引擎共享的抓取上下文。
 
-import type { TaskCheckpoint, WorkRecord } from '../../types';
+import type { SearchTarget, TaskCheckpoint, WorkRecord } from '../../types';
 import type { AdaptiveRateLimiter } from '../rate-limiter';
 
 export type AbortKind = 'pause' | 'cancel';
@@ -26,6 +26,8 @@ export class BudgetExhaustedError extends Error {
 
 export interface EngineContext {
   task: TaskCheckpoint;
+  /** 当前集合的搜索匹配范围（tags 部分/完全/标题+说明） */
+  searchTarget: SearchTarget;
   limiter: AdaptiveRateLimiter;
   /** 暂停/取消时 abort，贯穿限流等待与 fetch */
   signal: AbortSignal;

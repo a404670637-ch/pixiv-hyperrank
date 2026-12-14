@@ -144,6 +144,7 @@ export class TaskRunner {
       requestsUsed = () => Math.max(0, this.limiter.getStatus().totalRequests - requestBaseline);
       const ctx: EngineContext = {
         task,
+        searchTarget: task.searchTarget ?? 'partial',
         limiter: this.limiter,
         signal: controller.signal,
         maxWorks: effectiveCap,
@@ -366,6 +367,7 @@ export class TaskRunner {
       kind: task.kind,
       id: task.id,
       label: task.label,
+      searchTarget: task.searchTarget ?? 'partial',
       count: count ?? Math.max(existing?.count ?? 0, task.stored),
       engines,
       updatedAt: Date.now(),

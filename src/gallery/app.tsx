@@ -6,6 +6,8 @@ import {
   DEFAULT_FILTER,
   DEFAULT_SETTINGS,
   collectionKeyOf,
+  normalizeSearchQuery,
+  type SearchTarget,
   type AuthState,
   type CollectionKind,
   type CollectionMeta,
@@ -20,6 +22,13 @@ import {
   type WorkColdRow,
 } from '../types';
 import { useVirtualGrid } from './use-virtual-grid';
+import {
+  clearViewHistory,
+  flushViewHistory,
+  loadViewHistoryIndex,
+  pruneViewHistoryIfNeeded,
+  recordView,
+} from '../storage/view-history';
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -29,6 +38,16 @@ const nf = new Intl.NumberFormat('zh-CN');
 
 function fmtNum(n: number | undefined | null): string {
   return nf.format(Math.round(n ?? 0));
+}
+
+function fmtRelative(ms: number): string {
+  const diff = Date.now() - ms;
+  if (diff < 60_000) return '刚刚';
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
+  if (diff < 7 * 86_400_000) return `${Math.floor(diff / 86_400_000)} 天前`;
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
 function fmtDate(sec: number): string {
@@ -94,6 +113,7 @@ export function App() {
   const [toast, setToastState] = useState<{ level: 'info' | 'warn' | 'error'; message: string } | null>(null);
   const [showAuth, setShowAuth] = useState(false);
   const [showAdd, setShowAdd] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
   const [oauthMsg, setOauthMsg] = useState('');
   const [refreshToken, setRefreshToken] = useState('');
   const [callbackUrl, setCallbackUrl] = useState('');
@@ -101,6 +121,7 @@ export function App() {
   const [tagExclude, setTagExclude] = useState('');
   const [tagSummary, setTagSummary] = useState('');
   const [addKind, setAddKind] = useState<CollectionKind>('tag');
+  const [addTarget, setAddTarget] = useState<SearchTarget>('partial');
   const [addValue, setAddValue] = useState('');
 
   const coldCache = useRef(new Map<number, WorkColdRow>());
@@ -280,9 +301,10 @@ export function App() {
       const id = p.get('id');
       const label = p.get('label') ?? id ?? '';
       const engineParam = p.get('engine') as EngineKind | null;
+      const targetParam = p.get('target') as SearchTarget | null;
 
       if (kind && id) {
-        const col: CollectionRef = { kind, id, label: label || id };
+        const col: CollectionRef = { kind, id, label: label || id, searchTarget: targetParam ?? undefined };
         setActiveRef(col);
         const key = collectionKeyOf(col);
         if (!disposed) {
@@ -419,6 +441,35 @@ export function App() {
     }));
   }
 
+  // ------------------------------------------------------------------ view history
+  // 启动 2.5s 后惰性清理一年前的记录；离开页面时把缓冲立即刷盘。
+  useEffect(() => {
+    const t = window.setTimeout(() => void pruneViewHistoryIfNeeded(), 2500);
+    const flush = () => void flushViewHistory();
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') flush();
+    };
+    window.addEventListener('pagehide', flush);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearTimeout(t);
+      window.removeEventListener('pagehide', flush);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, []);
+
+  // 打开详情后停留 400ms 才算“看过”，避免 ←/→ 快速翻页把历史刷爆。
+  useEffect(() => {
+    if (selectedIndex === null || !result) return;
+    const pid = result.ids[selectedIndex];
+    if (!pid) return;
+    const t = window.setTimeout(
+      () => recordView({ pid, sourceCollectionKey: activeKeyRef.current ?? undefined }),
+      400,
+    );
+    return () => window.clearTimeout(t);
+  }, [selectedIndex, result]);
+
   // ------------------------------------------------------------------ cold rows
   const ensureRows = useCallback(async (start: number, end: number) => {
     const res = result;
@@ -552,7 +603,7 @@ export function App() {
                     class={`coll ${c.key === activeKey ? 'active' : ''}`}
                     key={c.key}
                     onClick={() => {
-                      setActiveRef({ kind: c.kind, id: c.id, label: c.label });
+                      setActiveRef({ kind: c.kind, id: c.id, label: c.label, searchTarget: c.searchTarget });
                       void loadCollection(c.key);
                     }}
                   >
@@ -577,6 +628,9 @@ export function App() {
                 ))
               )}
             </div>
+            <button class="btn sm ghost" style="margin-top:8px;width:100%" onClick={() => setShowHistory(true)}>
+              🕘 浏览历史（保留 1 年）
+            </button>
           </section>
 
           {/* task */}
@@ -1021,11 +1075,23 @@ export function App() {
                   setSelectedIndex(index);
                   void ensureRows(index, index + 1);
                 }}
+                paused={showHistory}
+                onExternalOpen={(pid) =>
+                  recordView({ pid, sourceCollectionKey: activeKeyRef.current ?? undefined })
+                }
               />
             )}
           </div>
         </main>
       </div>
+
+      {showHistory ? (
+        <HistoryPanel
+          onClose={() => setShowHistory(false)}
+          onBookmark={toggleBookmark}
+          onBlock={blockArtist}
+        />
+      ) : null}
 
       {selectedRow ? (
         <DetailModal
@@ -1136,6 +1202,26 @@ export function App() {
                 if (e.key === 'Enter') void doAdd();
               }}
             />
+            {addKind === 'tag' ? (
+              <div class="field">
+                <span title="对齐 Pixiv 搜索框的三档匹配范围">匹配范围</span>
+                <select
+                  class="select grow"
+                  value={addTarget}
+                  onChange={(e) => setAddTarget((e.target as HTMLSelectElement).value as SearchTarget)}
+                >
+                  <option value="partial">标签 · 部分一致（默认，含“裸足/3本足”这类子标签）</option>
+                  <option value="exact">标签 · 完全一致（只命中同名标签）</option>
+                  <option value="title_caption">标签 + 标题/说明（范围最宽）</option>
+                </select>
+              </div>
+            ) : null}
+            {addKind === 'tag' ? (
+              <div class="note">
+                支持 Pixiv 搜索语法：空格 = AND，<code>-词</code> = 排除，<code>OR</code> = 或，括号分组前后要留空格。
+                例如 <code>黒ストッキング 足</code> 会同时要求两个标签（各自按所选范围匹配）。
+              </div>
+            ) : null}
             {engineChoice === 'app' ? (
               <div class="field">
                 <span>B 模式</span>
@@ -1168,7 +1254,7 @@ export function App() {
   );
 
   async function doAdd(): Promise<void> {
-    const raw = addValue.trim();
+    const raw = normalizeSearchQuery(addValue);
     if (!raw) return;
     let col: CollectionRef;
     if (addKind === 'artist') {
@@ -1178,7 +1264,8 @@ export function App() {
       }
       col = { kind: 'artist', id: raw, label: `画师 ${raw}` };
     } else {
-      col = { kind: 'tag', id: raw, label: raw };
+      const suffix = addTarget === 'exact' ? ' · 完全一致' : addTarget === 'title_caption' ? ' · 标题+说明' : '';
+      col = { kind: 'tag', id: raw, label: `${raw}${suffix}`, searchTarget: addTarget };
     }
     setShowAdd(false);
     setAddValue('');
@@ -1208,10 +1295,13 @@ interface GridProps {
   containerRef: { current: HTMLDivElement | null };
   onVisible: (start: number, end: number) => void;
   onOpen: (index: number) => void;
+  /** 历史浮层打开时暂停画廊的全局快捷键 */
+  paused?: boolean;
+  onExternalOpen?: (pid: number) => void;
 }
 
 function GridBody(props: GridProps) {
-  const { result, cache, selectedIndex, foldMap, containerRef, onVisible, onOpen } = props;
+  const { result, cache, selectedIndex, foldMap, containerRef, onVisible, onOpen, paused, onExternalOpen } = props;
   const vg = useVirtualGrid(result.ids.length, containerRef as never);
 
   useEffect(() => {
@@ -1226,6 +1316,7 @@ function GridBody(props: GridProps) {
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
+      if (paused) return;
       const el = e.target as HTMLElement | null;
       if (el && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return;
       if (e.key === 'ArrowRight') {
@@ -1238,12 +1329,13 @@ function GridBody(props: GridProps) {
         onOpen(prev);
       } else if (e.key === 'Enter' && selectedIndex !== null) {
         const id = result.ids[selectedIndex];
+        onExternalOpen?.(id);
         window.open(`https://www.pixiv.net/artworks/${id}`, '_blank', 'noopener');
       }
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [selectedIndex, result, onOpen]);
+  }, [selectedIndex, result, onOpen, paused, onExternalOpen]);
 
   return (
     <div class="grid-inner" style={{ height: `${vg.totalHeight}px` }}>
@@ -1273,8 +1365,10 @@ function Card(props: {
   selected: boolean;
   folded: number;
   onOpen: () => void;
+  /** 历史视图用：替代收藏数显示相对观看时间 */
+  subText?: string;
 }) {
-  const { slot, row, imgH, selected, folded, onOpen } = props;
+  const { slot, row, imgH, selected, folded, onOpen, subText } = props;
   return (
     <div
       class={`card ${selected ? 'selected' : ''}`}
@@ -1306,8 +1400,195 @@ function Card(props: {
         <div class="title">{row?.title ?? '加载中…'}</div>
         <div class="sub">
           <span class="artist">{row?.userName ?? ''}</span>
-          <span class="bm">♥ {row ? fmtNum(row.bookmarks) : '—'}</span>
+          <span class="bm">{subText ?? `♥ ${row ? fmtNum(row.bookmarks) : '—'}`}</span>
         </div>
+      </div>
+    </div>
+  );
+}
+
+function placeholderCold(pid: number): WorkColdRow {
+  return {
+    id: pid,
+    userId: 0,
+    userName: '',
+    title: `作品 #${pid}`,
+    thumbUrl: '',
+    width: 0,
+    height: 0,
+    pageCount: 1,
+    illustType: 0,
+    xRestrict: 0,
+    isAI: false,
+    suspectedAI: false,
+    bookmarked: false,
+    createdAt: 0,
+    bookmarks: 0,
+    views: 0,
+    tagIds: [],
+  };
+}
+
+function HistoryPanel(props: {
+  onClose: () => void;
+  onBookmark: (row: WorkColdRow) => Promise<void>;
+  onBlock: (row: WorkColdRow) => Promise<void>;
+}) {
+  const [range, setRange] = useState<'all' | '7' | '30' | '90'>('all');
+  const [data, setData] = useState<{ pids: Uint32Array; viewedAts: Float64Array; total: number } | null>(null);
+  const [cache, setCache] = useState<Map<number, WorkColdRow>>(new Map());
+  const [selectedPid, setSelectedPid] = useState<number | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const vg = useVirtualGrid(data?.pids.length ?? 0, containerRef as never);
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      await flushViewHistory();
+      await pruneViewHistoryIfNeeded();
+      const sinceMs = range === 'all' ? undefined : Date.now() - Number(range) * 86_400_000;
+      const index = await loadViewHistoryIndex({ sinceMs });
+      if (!cancelled) {
+        setData(index);
+        setCache(new Map());
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [range]);
+
+  useEffect(() => {
+    if (!data) return;
+    const ids: number[] = [];
+    for (let i = vg.startIndex; i < vg.endIndex; i++) {
+      const pid = data.pids[i];
+      if (pid && !cache.has(pid) && !ids.includes(pid)) ids.push(pid);
+    }
+    if (ids.length === 0) return;
+    let cancelled = false;
+    void getColdRows(ids).then((map) => {
+      if (cancelled) return;
+      setCache((prev) => {
+        const next = new Map(prev);
+        for (const pid of ids) next.set(pid, map.get(pid) ?? placeholderCold(pid));
+        return next;
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [data, vg.startIndex, vg.endIndex, cache]);
+
+  useEffect(() => {
+    if (!selectedPid || cache.has(selectedPid)) return;
+    let cancelled = false;
+    void getColdRows([selectedPid]).then((map) => {
+      if (cancelled) return;
+      setCache((prev) => new Map(prev).set(selectedPid, map.get(selectedPid) ?? placeholderCold(selectedPid)));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedPid, cache]);
+
+  // 历史页里也按 400ms 停留记录复看，刷新 viewedAt，但不重排当前列表。
+  useEffect(() => {
+    if (!selectedPid) return;
+    const t = window.setTimeout(() => recordView({ pid: selectedPid }), 400);
+    return () => window.clearTimeout(t);
+  }, [selectedPid]);
+
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (selectedPid) setSelectedPid(null);
+      else props.onClose();
+    };
+    window.addEventListener('keydown', handler);
+    return () => window.removeEventListener('keydown', handler);
+  }, [selectedPid, props]);
+
+  const selectedRow = selectedPid ? cache.get(selectedPid) : undefined;
+  const total = data?.total ?? 0;
+
+  return (
+    <div class="mask" onClick={(e) => e.target === e.currentTarget && props.onClose()}>
+      <div class="history-panel" onClick={(e) => e.stopPropagation()}>
+        <div class="history-head">
+          <b>🕘 浏览历史</b>
+          <span class="stat">
+            <b>{fmtNum(total)}</b>
+            <span class="u">条 · 保留 365 天</span>
+          </span>
+          <div class="top-spacer" />
+          <select
+            class="select"
+            value={range}
+            onChange={(e) => setRange((e.target as HTMLSelectElement).value as 'all' | '7' | '30' | '90')}
+          >
+            <option value="all">全部（1 年内）</option>
+            <option value="7">近 7 天</option>
+            <option value="30">近 30 天</option>
+            <option value="90">近 90 天</option>
+          </select>
+          <button
+            class="btn sm"
+            onClick={async () => {
+              if (!window.confirm('清空全部浏览历史？此操作不可撤销。')) return;
+              await clearViewHistory();
+              setData({ pids: new Uint32Array(0), viewedAts: new Float64Array(0), total: 0 });
+              setCache(new Map());
+            }}
+          >
+            清空
+          </button>
+          <button class="btn sm ghost" onClick={props.onClose}>
+            关闭
+          </button>
+        </div>
+        <div class="note" style="margin:0;padding:8px 16px;border-bottom:1px solid var(--line)">
+          只记录你在本画廊内停留观看的作品（400ms 以上），不会读取或同步 Pixiv 官方浏览历史；同一作品再次观看会刷新时间。
+        </div>
+        <div class="grid" ref={containerRef}>
+          {data && data.total > 0 ? (
+            <div class="grid-inner" style={{ height: `${vg.totalHeight}px` }}>
+              {vg.slots.map((slot) => {
+                const pid = data.pids[slot.index];
+                const row = cache.get(pid);
+                return (
+                  <Card
+                    key={pid}
+                    slot={slot}
+                    row={row}
+                    imgH={vg.imgH}
+                    selected={selectedPid === pid}
+                    folded={0}
+                    subText={row ? fmtRelative(data.viewedAts[slot.index]) : undefined}
+                    onOpen={() => setSelectedPid(pid)}
+                  />
+                );
+              })}
+            </div>
+          ) : (
+            <div class="empty">
+              <div class="box">
+                <div class="big">🕘</div>
+                <h2>{data ? '还没有浏览记录' : '正在读取浏览历史…'}</h2>
+                <p>在画廊里点开作品并停留片刻，就会记录在这里；超过一年的记录会自动清除。</p>
+              </div>
+            </div>
+          )}
+        </div>
+        {selectedRow ? (
+          <DetailModal
+            row={selectedRow}
+            folded={0}
+            onClose={() => setSelectedPid(null)}
+            onBookmark={() => void props.onBookmark(selectedRow)}
+            onBlock={() => void props.onBlock(selectedRow)}
+          />
+        ) : null}
       </div>
     </div>
   );

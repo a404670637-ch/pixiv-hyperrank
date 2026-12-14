@@ -9,15 +9,27 @@ export type EngineBMode = 'full' | 'essence';
 export type SyncAction = 'smart' | 'top' | 'backfill' | 'full';
 export type CollectionKind = 'tag' | 'artist';
 
+/** 建库搜索的匹配范围（对齐 Pixiv 搜索框的三档） */
+export type SearchTarget = 'partial' | 'exact' | 'title_caption';
+
+/** 规范化用户输入：全角空格→半角、折叠空白、去首尾空格。保留 OR / - / 括号等语法。 */
+export function normalizeSearchQuery(raw: string): string {
+  return raw.replace(/　/g, ' ').trim().replace(/\s+/g, ' ');
+}
+
 export interface CollectionRef {
   kind: CollectionKind;
-  /** tag 文本，或画师 userId 的字符串形式 */
+  /** tag 文本（已规范化），或画师 userId 的字符串形式 */
   id: string;
   label: string;
+  /** 仅 tag 使用；缺省=partial（兼容旧集合） */
+  searchTarget?: SearchTarget;
 }
 
 export function collectionKeyOf(c: CollectionRef): string {
-  return `${c.kind}:${c.id}`;
+  const base = `${c.kind}:${c.id}`;
+  if (c.kind === 'tag' && c.searchTarget && c.searchTarget !== 'partial') return `${base}::${c.searchTarget}`;
+  return base;
 }
 
 export function parseCollectionKey(key: string): CollectionRef | null {
@@ -25,8 +37,27 @@ export function parseCollectionKey(key: string): CollectionRef | null {
   if (i <= 0) return null;
   const kind = key.slice(0, i);
   if (kind !== 'tag' && kind !== 'artist') return null;
-  const id = key.slice(i + 1);
-  return { kind, id, label: id };
+  let id = key.slice(i + 1);
+  let searchTarget: SearchTarget | undefined;
+  if (kind === 'tag') {
+    for (const t of ['exact', 'title_caption'] as const) {
+      const suffix = `::${t}`;
+      if (id.endsWith(suffix)) {
+        id = id.slice(0, -suffix.length);
+        searchTarget = t;
+        break;
+      }
+    }
+  }
+  return { kind, id, label: id, searchTarget };
+}
+
+/** 本地观看历史：同一 PID 覆盖写入，viewedAt 取最近一次观看时间（UTC 毫秒）。 */
+export interface ViewHistoryRecord {
+  pid: number;
+  viewedAt: number;
+  viewCount: number;
+  sourceCollectionKey?: string;
 }
 
 /** 单条作品（冷热两用）：热字段进列式引擎，冷字段进 works_cold。 */
@@ -85,6 +116,8 @@ export interface TaskCheckpoint {
   id: string;
   label: string;
   engine: EngineKind;
+  /** 建库搜索匹配范围；旧任务缺省=partial */
+  searchTarget?: SearchTarget;
   status: TaskStatus;
   stage: TaskStage;
   /** 引擎 B 的日期滑窗游标（YYYY-MM-DD），null 表示从最新开始 */
@@ -134,6 +167,8 @@ export interface CollectionMeta {
   kind: CollectionKind;
   id: string;
   label: string;
+  /** 建库搜索匹配范围；旧集合缺省=partial */
+  searchTarget?: SearchTarget;
   count: number;
   engines: EngineKind[];
   updatedAt: number;

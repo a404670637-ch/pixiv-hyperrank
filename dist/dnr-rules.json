@@ -90,5 +90,30 @@
         "xmlhttprequest"
       ]
     }
+  },
+  {
+    "id": 4,
+    "priority": 1,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [
+        {
+          "header": "Referer",
+          "operation": "set",
+          "value": "https://www.pixiv.net/"
+        },
+        {
+          "header": "Origin",
+          "operation": "remove"
+        }
+      ]
+    },
+    "condition": {
+      "urlFilter": "||www.pixiv.net/ajax/",
+      "resourceTypes": [
+        "xmlhttprequest",
+        "other"
+      ]
+    }
   }
 ]

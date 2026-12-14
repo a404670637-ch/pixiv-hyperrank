@@ -14,7 +14,7 @@ import {
   webRecommendPath,
   webSearchPath,
 } from '../pixiv-web';
-import { withAbort } from '../abort';
+import { cancellableSleep, withAbort } from '../abort';
 import type { EngineContext, EngineResult } from './types';
 
 const PAGE_SIZE = 60;
@@ -30,7 +30,8 @@ async function getJson<T>(path: string, ctx: EngineContext): Promise<T> {
     ctx.signal,
   );
   if (!res.ok) {
-    throw new Error(`web ajax ${path} -> HTTP ${res.status} ${res.text.slice(0, 160)}`);
+    const detail = res.error ? `（${res.error}）` : '';
+    throw new Error(`web ajax ${path} -> HTTP ${res.status}${detail} ${res.text.slice(0, 160)}`);
   }
   const json = JSON.parse(res.text) as T & { error?: boolean; message?: string };
   if (json.error) throw new Error(`web ajax error: ${json.message ?? 'unknown'}`);
@@ -65,7 +66,7 @@ async function searchPage(
   ctx: EngineContext,
   bucket?: number,
 ): Promise<{ items: WebIllustItem[]; total: number; translations?: WebTagTranslation }> {
-  const path = bucket ? webBucketPath(tag, bucket, page) : webSearchPath(tag, page);
+  const path = bucket ? webBucketPath(tag, bucket, page) : webSearchPath(tag, page, ctx.searchTarget);
   const json = await getJson<{ body: WebSearchBody }>(path, ctx);
   const body = json.body ?? {};
   const items = dedupe(body.illustManga?.data ?? []);
@@ -146,7 +147,21 @@ export async function runWebEngine(ref: CollectionRef, ctx: EngineContext): Prom
   }
 
   // tag：第一页定规模
-  const first = await searchPage(ref.id, 1, ctx);
+  let first = await searchPage(ref.id, 1, ctx);
+  // 0 结果：先短暂重试，再用金丝雀词确认接口没被限流；确认可用就直接完成，不白跑桶/推荐。
+  if (first.items.length === 0 && first.total === 0) {
+    await ctx.report({ message: '没有匹配结果，3 秒后确认一次…' });
+    await cancellableSleep(3_000, ctx.signal);
+    first = await searchPage(ref.id, 1, ctx);
+    if (first.items.length === 0) {
+      const canary = await searchPage('女の子', 1, ctx);
+      if (canary.items.length > 0) {
+        await ctx.report({ message: '搜索式无匹配结果（0 条）' });
+        return { scanned: 0, stored: 0, truncated: false, limitReached: false };
+      }
+      throw new Error('Web 搜索接口连续返回空结果，疑似被限流；请稍后点「继续」');
+    }
+  }
   ctx.checkAbort();
   await absorb(first.items, ctx, first.translations);
   const total = first.total;
@@ -154,7 +169,8 @@ export async function runWebEngine(ref: CollectionRef, ctx: EngineContext): Prom
   const detailIds: number[] = first.items.map((it) => Number(it.id));
   await ctx.report({ offset: 1, message: small ? `小中 Tag（${total} 条）` : `大 Tag（${total} 条），走阶梯桶` });
 
-  if (small) {
+  // 完全一致 / 标题+说明：不做 users入り 桶（桶只对部分一致标签有意义），直接线性翻页。
+  if (small || ctx.searchTarget !== 'partial') {
     const pages = Math.min(MAX_PAGES, Math.ceil(total / PAGE_SIZE));
     for (let p = 2; p <= pages; p++) {
       ctx.checkAbort();

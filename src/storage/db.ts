@@ -1,10 +1,10 @@
-// IndexedDB schema v2：
-// - snapshot_parts：把热列 / 标签字典 / 倒排索引 / 元信息拆成独立记录（避免单条 128MB 上限）
-// - wal：入库过程中的增量日志（小记录、顺序追加），暂停/完成/攒够 1 万条时压缩成完整快照
+// IndexedDB schema v3：
+// - v2：snapshot_parts（热列/字典/倒排/元信息分片）+ wal 增量日志
+// - v3：view_history 本地观看历史（按 PID 覆盖，viewedAt 索引）
 // 旧 v1 的 snapshots 记录继续保留读取（迁移用），写入时不再产生。
 
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
-import type { CollectionMeta, EngineKind, TaskCheckpoint, WorkColdRow } from '../types';
+import type { CollectionMeta, EngineKind, TaskCheckpoint, ViewHistoryRecord, WorkColdRow } from '../types';
 
 export type SnapshotPartKind = 'hot' | 'dict' | 'index' | 'meta';
 
@@ -77,13 +77,18 @@ interface HrDB extends DBSchema {
     key: string;
     value: CryptoKey;
   };
+  view_history: {
+    key: number;
+    value: ViewHistoryRecord;
+    indexes: { by_viewedAt: number };
+  };
 }
 
 let dbPromise: Promise<IDBPDatabase<HrDB>> | null = null;
 
 export function db(): Promise<IDBPDatabase<HrDB>> {
   if (!dbPromise) {
-    dbPromise = openDB<HrDB>('pixiv-hyperrank', 2, {
+    dbPromise = openDB<HrDB>('pixiv-hyperrank', 3, {
       upgrade(database, oldVersion) {
         if (oldVersion < 1) {
           database.createObjectStore('snapshots', { keyPath: 'key' });
@@ -97,6 +102,10 @@ export function db(): Promise<IDBPDatabase<HrDB>> {
           database.createObjectStore('snapshot_parts', { keyPath: 'key' });
           const wal = database.createObjectStore('wal', { keyPath: 'id', autoIncrement: true });
           wal.createIndex('byCollection', 'collectionKey');
+        }
+        if (oldVersion < 3) {
+          const history = database.createObjectStore('view_history', { keyPath: 'pid' });
+          history.createIndex('by_viewedAt', 'viewedAt');
         }
       },
     });

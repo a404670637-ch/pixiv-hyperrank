@@ -5,7 +5,7 @@
 // - Smart Sync：顶部追新（时间水位线 + 24h 重叠）→ 底部 Backfill（从已覆盖的最早日期继续往过去挖）
 // - essence 模式：users入り 阶梯桶 + 近 90 天
 
-import type { CollectionRef, EngineBMode, SyncAction, WorkRecord } from '../../types';
+import type { CollectionRef, EngineBMode, SearchTarget, SyncAction, WorkRecord } from '../../types';
 import { fromAppIllust } from '../normalize';
 import { PixivAppClient, getValidTokens, AuthRequiredError } from '../pixiv-app';
 import { HttpError } from '../http';
@@ -17,6 +17,8 @@ const MAX_SAFE_OFFSET = 4980;
 const PIXIV_LAUNCH_DATE = '2007-09-10';
 const SOFT_BAN_WAIT_MS = 240_000;
 const MAX_SOFT_BAN_ROUNDS = 4;
+/** 已知必定有结果的探针词：用来区分“搜索式本身 0 条”和“接口被软限流”。 */
+const CANARY_WORD = '女の子';
 const MAX_PAGES_PER_PHASE = 6000;
 const TOP_OVERLAP_SEC = 86_400;
 const ESSENCE_BUCKETS = [10_000, 5_000, 1_000, 500, 100] as const;
@@ -168,7 +170,7 @@ async function fetchPage(
   params: { word: string; offset: number; endDate: string | null },
 ): Promise<{ illusts: import('../pixiv-app').AppIllust[]; next_url: string | null }> {
   return withRetry(ctx, '搜索', () =>
-    ctx.limiter.schedule((signal) => client.searchIllust({ ...params, signal }), {
+    ctx.limiter.schedule((signal) => client.searchIllust({ ...params, searchTarget: ctx.searchTarget, signal }), {
       priority: 'low',
       signal: ctx.signal,
     }),
@@ -219,8 +221,22 @@ async function scanPhase(
         continue;
       }
 
-      // A2. 原地重试两次（终局验证阶段不必重试）
-      if (!verifyingEnd) {
+      // A1.5 第一页就空且没有下一页：可能只是这个搜索式真的 0 条。
+      // 短暂重试一次；若仍空，用全局金丝雀确认接口可用，可用则直接判 0 条，
+      // 避免进入 4 轮 × 240s 的软限流死等。
+      if (!verifyingEnd && cursorDate === null && offset === 0 && ctx.task.scanned === 0) {
+        await cancellableSleep(4_000, ctx.signal);
+        page = await fetchPage(client, ctx, { word: phase.word, offset: 0, endDate: cursorDate });
+        if (!page.illusts || page.illusts.length === 0) {
+          const canary = await fetchPage(client, ctx, { word: CANARY_WORD, offset: 0, endDate: null });
+          if ((canary.illusts?.length ?? 0) > 0) {
+            return { done: true, reason: '搜索式无匹配结果', state: { cursorDate, offset }, head };
+          }
+        }
+      }
+
+      // A2. 原地重试两次（终局验证阶段不必重试；A1.5 已重试成功则跳过）
+      if (!verifyingEnd && (!page.illusts || page.illusts.length === 0)) {
         for (const wait of [15_000, 45_000]) {
           await ctx.report({ message: `空结果，${Math.round(wait / 1000)}s 后原地重试…` });
           await cancellableSleep(wait, ctx.signal);
@@ -241,7 +257,7 @@ async function scanPhase(
 
       // A3. 金丝雀探针
       if (!page.illusts || page.illusts.length === 0) {
-        const probe = await fetchPage(client, ctx, { word: phase.word, offset: 0, endDate: null });
+        const probe = await fetchPage(client, ctx, { word: CANARY_WORD, offset: 0, endDate: null });
 
         if (!probe.illusts || probe.illusts.length === 0) {
           softRounds++;
@@ -448,10 +464,27 @@ async function scanArtist(client: PixivAppClient, ctx: EngineContext, ref: Colle
 // essence 模式（桶 + 近 90 天）
 // ---------------------------------------------------------------------------
 
-export function buildPhases(tag: string, mode: EngineBMode, today: string = todayJst()): Phase[] {
+export function buildPhases(
+  tag: string,
+  mode: EngineBMode,
+  today: string = todayJst(),
+  target: SearchTarget = 'partial',
+): Phase[] {
   if (mode !== 'essence') return [{ word: tag, label: '全量历史' }];
+  // users入り 桶只对“标签部分一致”有意义；完全一致/标题+说明走近 90 天直搜，避免语义串味。
+  if (target !== 'partial') {
+    return [
+      {
+        word: tag,
+        label: '近 90 天',
+        initialEndDate: today,
+        cutoffDate: subtractDays(today, 90),
+      },
+    ];
+  }
+  const wrapped = /[()]|\s|(^|\s)-|(^|\s)OR(\s|$)/.test(tag) ? `( ${tag} )` : tag;
   return [
-    ...ESSENCE_BUCKETS.map((bucket) => ({ word: `${tag} ${bucket}users入り`, label: `${bucket}users入り` })),
+    ...ESSENCE_BUCKETS.map((bucket) => ({ word: `${wrapped} ${bucket}users入り`, label: `${bucket}users入り` })),
     {
       word: tag,
       label: '近 90 天',
@@ -462,7 +495,7 @@ export function buildPhases(tag: string, mode: EngineBMode, today: string = toda
 }
 
 async function runEssence(client: PixivAppClient, ctx: EngineContext, tag: string): Promise<boolean> {
-  const phases = buildPhases(tag, 'essence');
+  const phases = buildPhases(tag, 'essence', todayJst(), ctx.searchTarget);
   const startPhase = Math.min(Math.max(0, ctx.task.phaseIndex ?? 0), phases.length - 1);
   let state: PhaseState = { cursorDate: ctx.task.cursorDate ?? null, offset: Math.max(0, ctx.task.offset || 0) };
   let limitReached = false;

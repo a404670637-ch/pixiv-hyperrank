@@ -1,6 +1,8 @@
 // Pixiv Web 端 ajax 接口的 URL 构造与响应类型。
-// 这些请求必须由运行在 www.pixiv.net 页面里的 content script 发出（同源带 Cookie），
-// 详见 src/content/content.ts 的 relay 分支。
+// 1.8.0 起由扩展（offscreen）直接 fetch，host_permissions + credentials:'include' 带 Cookie；
+// 只有直连传输失败时才回退到 content script 的同源中继。
+
+import type { SearchTarget } from '../types';
 
 export interface WebIllustItem {
   id: string;
@@ -56,23 +58,29 @@ export interface WebProfileAllBody {
 
 export const USER_BUCKETS = [10000, 5000, 1000, 500, 100] as const;
 
-export function webSearchPath(tag: string, page: number, exactTags = false): string {
+export function webSearchPath(tag: string, page: number, target: SearchTarget = 'partial'): string {
   const q = new URLSearchParams({
     word: tag,
     order: 'date_d',
     mode: 'all',
     p: String(page),
-    s_mode: exactTags ? 's_tag_full' : 's_tag',
+    s_mode: target === 'exact' ? 's_tag_full' : target === 'title_caption' ? 's_tc' : 's_tag',
     type: 'all',
     lang: 'zh',
   });
   return `/ajax/search/artworks/${encodeURIComponent(tag)}?${q.toString()}`;
 }
 
+/** 查询串里含空格 / OR / - / 括号时，拼 users入り 桶必须加括号，否则 AND/OR 优先级会被改写。 */
+function wrapForBucket(tag: string): string {
+  return /[()]|\s|(^|\s)-|(^|\s)OR(\s|$)/.test(tag) ? `( ${tag} )` : tag;
+}
+
 /** “2000users入り” 阶梯桶：用部分匹配，才能同时命中 `10000users入り` 与 `原神10000users入り`。 */
 export function webBucketPath(tag: string, bucket: number, page: number): string {
+  const query = `${wrapForBucket(tag)} ${bucket}users入り`;
   const q = new URLSearchParams({
-    word: `${tag} ${bucket}users入り`,
+    word: query,
     order: 'date_d',
     mode: 'all',
     p: String(page),
@@ -80,7 +88,7 @@ export function webBucketPath(tag: string, bucket: number, page: number): string
     type: 'all',
     lang: 'zh',
   });
-  return `/ajax/search/artworks/${encodeURIComponent(`${tag} ${bucket}users入り`)}?${q.toString()}`;
+  return `/ajax/search/artworks/${encodeURIComponent(query)}?${q.toString()}`;
 }
 
 export function webProfileAllPath(userId: string): string {

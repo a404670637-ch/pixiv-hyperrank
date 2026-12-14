@@ -2,7 +2,7 @@
 // 1) 在 /tags/* 与 /users/* 页面注入「用 HyperRank 打开」按钮
 // 2) 作为同源代理，替扩展后台请求 www.pixiv.net 的 ajax 接口（自动带登录 Cookie）
 
-import type { CollectionRef } from '../types';
+import { normalizeSearchQuery, type CollectionRef } from '../types';
 
 declare global {
   interface Window {
@@ -17,10 +17,20 @@ if (!window.__hyperrankLoaded) {
 
 function currentTarget(): CollectionRef | null {
   const path = location.pathname;
+  // Pixiv 的 SPA 搜索页：/search?q=...&s_mode=s_tag|s_tag_full|s_tc（也兼容老参数 word）
+  if (path === '/search' || path.startsWith('/search/')) {
+    const p = new URLSearchParams(location.search);
+    const raw = p.get('q') ?? p.get('word') ?? '';
+    const name = normalizeSearchQuery(raw);
+    if (!name) return null;
+    const mode = p.get('s_mode');
+    const searchTarget = mode === 's_tag_full' ? 'exact' : mode === 's_tc' ? 'title_caption' : 'partial';
+    return { kind: 'tag', id: name, label: name, searchTarget };
+  }
   const tag = /^\/tags\/([^/]+)/.exec(path);
   if (tag) {
     const name = decodeURIComponent(tag[1]);
-    return { kind: 'tag', id: name, label: name };
+    return { kind: 'tag', id: name, label: name, searchTarget: 'partial' };
   }
   const user = /^\/users\/(\d+)/.exec(path);
   if (user) {
@@ -75,6 +85,7 @@ function main(): void {
   };
 
   btn.addEventListener('click', () => {
+    if (!chrome.runtime?.id) return;
     const target = currentTarget();
     if (!target) return;
     btn.disabled = true;
@@ -106,7 +117,17 @@ function main(): void {
   }, 800);
   window.addEventListener('popstate', sync);
 
-  // 同源代理
+}
+
+// 同源代理监听器独立于页面按钮：即使 UI 已经在旧 world 里初始化过，重新注入
+// content.js 时也一定能把 relay 通道重新挂上（扩展刷新后旧标签页无需手动刷新）。
+installRelay();
+
+function installRelay(): void {
+  const w = window as unknown as { __hyperrankRelayInstalled?: boolean };
+  if (w.__hyperrankRelayInstalled) return;
+  w.__hyperrankRelayInstalled = true;
+  if (!chrome.runtime?.id) return;
   chrome.runtime.onMessage.addListener((msg: unknown, _sender, sendResponse) => {
     const m = msg as { __hyperrank?: string; path?: string; init?: { method?: string; body?: string } };
     if (m?.__hyperrank === 'ping') {
@@ -114,7 +135,10 @@ function main(): void {
       return false;
     }
     if (m?.__hyperrank === 'relay' && typeof m.path === 'string') {
-      void relay(m.path, m.init).then(sendResponse);
+      void relay(m.path, m.init).then(
+        (r) => sendResponse(r),
+        (err) => sendResponse({ ok: false, status: 0, text: '', error: (err as Error)?.message ?? String(err) }),
+      );
       return true;
     }
     return false;
@@ -137,6 +161,7 @@ async function relay(
     headers,
     credentials: 'include',
     body: init?.body,
+    signal: AbortSignal.timeout(15_000),
   });
   const text = await res.text();
   return { ok: res.ok, status: res.status, text };

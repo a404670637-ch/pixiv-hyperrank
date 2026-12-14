@@ -136,7 +136,17 @@ const seedScript = `(async () => {
     }
   }
 
-  const db = await new Promise((res, rej) => { const r = indexedDB.open('pixiv-hyperrank'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+  const db = await new Promise((res, rej) => {
+    const r = indexedDB.open('pixiv-hyperrank', 3);
+    r.onupgradeneeded = () => {
+      const d = r.result;
+      if (!d.objectStoreNames.contains('view_history')) {
+        const st = d.createObjectStore('view_history', { keyPath: 'pid' });
+        st.createIndex('by_viewedAt', 'viewedAt');
+      }
+    };
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  });
   const tx = db.transaction(['snapshot_parts','wal','works_cold','collections','tasks'], 'readwrite');
   const sp = tx.objectStore('snapshot_parts');
   const nowMs = Date.now();
@@ -164,6 +174,11 @@ const seedScript = `(async () => {
     cursorDate:'2018-01-01', offset:0, scanned:0, stored:N+WALN, lastTopPid:0, startedAt:nowMs, updatedAt:nowMs,
     message:'已达集合上限 300,000 条（库内 550）', pauseReason:'limit_reached' });
   await new Promise((res, rej) => { tx.oncomplete = res; tx.onerror = () => rej(tx.error); });
+  const vtx = db.transaction('view_history', 'readwrite');
+  vtx.objectStore('view_history').put({ pid: 900000, viewedAt: nowMs - 5 * 60_000, viewCount: 3, sourceCollectionKey: 'tag:demo' });
+  vtx.objectStore('view_history').put({ pid: 900001, viewedAt: nowMs - 26 * 3600_000, viewCount: 1, sourceCollectionKey: 'tag:demo' });
+  vtx.objectStore('view_history').put({ pid: 900549, viewedAt: nowMs - 3 * 86400_000, viewCount: 2, sourceCollectionKey: 'tag:demo' });
+  await new Promise((res, rej) => { vtx.oncomplete = res; vtx.onerror = () => rej(vtx.error); });
   db.close();
   return 'seeded';
 })().catch((e) => ({ error: String((e && e.stack) || e) }))`;
@@ -198,15 +213,34 @@ try {
   await sleep(1600);
 
   const check = await page.send('Runtime.evaluate', {
-    expression: `JSON.stringify({
-      cards: document.querySelectorAll('.card').length,
-      bodyHasDemo: document.body.innerText.includes('Demo'),
-      hittest: document.body.innerText.includes('550'),
-      hasLimitUi: document.body.innerText.includes('本 Tag 无上限并继续'),
-      firstTitle: document.querySelector('.card .title')?.textContent ?? '',
-      hasSkel: !!document.querySelector('.skel'),
-      text: document.body.innerText.slice(0, 260)
-    })`,
+    expression: `(async () => {
+      const before = document.querySelectorAll('.card').length;
+      // 先点开一张作品并停留 700ms，验证“观看”会写入 view_history
+      const cards = [...document.querySelectorAll('.card')];
+      cards[1]?.click();
+      await new Promise((r) => setTimeout(r, 900));
+      const close = [...document.querySelectorAll('.detail button')].find((b) => b.textContent.includes('关闭'));
+      close?.click();
+      await new Promise((r) => setTimeout(r, 300));
+      const btn = [...document.querySelectorAll('button')].find((b) => b.textContent.includes('浏览历史'));
+      btn?.click();
+      await new Promise((r) => setTimeout(r, 1000));
+      const panel = document.querySelector('.history-panel');
+      return JSON.stringify({
+        cards: before,
+        bodyHasDemo: document.body.innerText.includes('Demo'),
+        hittest: document.body.innerText.includes('550'),
+        hasLimitUi: document.body.innerText.includes('本 Tag 无上限并继续'),
+        firstTitle: document.querySelector('.card .title')?.textContent ?? '',
+        hasSkel: !!document.querySelector('.skel'),
+        hasHistory: !!panel,
+        historyCards: panel ? panel.querySelectorAll('.card').length : 0,
+      historyJustNow: panel ? panel.innerText.includes('刚刚') : false,
+        historyText: panel ? panel.innerText.slice(0, 200) : '',
+        text: document.body.innerText.slice(0, 260)
+      });
+    })()`,
+    awaitPromise: true,
     returnByValue: true,
   });
   console.log('[check]', check.result.value);
@@ -220,8 +254,8 @@ try {
 
   const parsed = JSON.parse(check.result.value);
   const walVisible = String(parsed.firstTitle).startsWith('增量作品');
-  const ok = parsed.cards > 5 && parsed.bodyHasDemo && parsed.hittest && walVisible && parsed.hasLimitUi && errs.length === 0;
-  console.log('[wal-visible]', walVisible);
+  const ok = parsed.cards > 5 && parsed.bodyHasDemo && parsed.hittest && walVisible && parsed.hasLimitUi && parsed.hasHistory && parsed.historyCards >= 4 && parsed.historyJustNow && errs.length === 0;
+  console.log('[wal-visible]', walVisible, '| [history]', parsed.hasHistory, parsed.historyCards);
   console.log(ok ? '\nUI 冒烟通过' : '\nUI 冒烟失败');
   process.exitCode = ok ? 0 : 1;
   page.close();

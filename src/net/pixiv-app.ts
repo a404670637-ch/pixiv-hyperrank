@@ -5,6 +5,7 @@
 import { md5Hex } from '../util/md5';
 import { HttpError, requestJson } from './http';
 import { loadTokens, saveTokens, type StoredTokens } from '../auth/secure-store';
+import type { SearchTarget } from '../types';
 
 export const PIXIV_APP = {
   // PKCE（client=pixiv-android）流程必须用这个 28 位 client_id；
@@ -203,11 +204,18 @@ export class PixivAppClient {
     offset?: number;
     endDate?: string | null;
     sort?: 'date_desc' | 'popular_desc';
+    searchTarget?: SearchTarget;
     signal?: AbortSignal;
   }): Promise<AppSearchResponse> {
+    const target =
+      params.searchTarget === 'exact'
+        ? 'exact_match_for_tags'
+        : params.searchTarget === 'title_caption'
+          ? 'title_and_caption'
+          : 'partial_match_for_tags';
     const q = new URLSearchParams({
       word: params.word,
-      search_target: 'partial_match_for_tags',
+      search_target: target,
       sort: params.sort ?? 'date_desc',
       filter: 'for_android',
       offset: String(params.offset ?? 0),

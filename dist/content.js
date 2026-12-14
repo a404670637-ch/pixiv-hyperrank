@@ -1,5 +1,10 @@
 "use strict";
 (() => {
+  // src/types.ts
+  function normalizeSearchQuery(raw) {
+    return raw.replace(/　/g, " ").trim().replace(/\s+/g, " ");
+  }
+
   // src/content/content.ts
   if (!window.__hyperrankLoaded) {
     window.__hyperrankLoaded = true;
@@ -7,10 +12,19 @@
   }
   function currentTarget() {
     const path = location.pathname;
+    if (path === "/search" || path.startsWith("/search/")) {
+      const p = new URLSearchParams(location.search);
+      const raw = p.get("q") ?? p.get("word") ?? "";
+      const name = normalizeSearchQuery(raw);
+      if (!name) return null;
+      const mode = p.get("s_mode");
+      const searchTarget = mode === "s_tag_full" ? "exact" : mode === "s_tc" ? "title_caption" : "partial";
+      return { kind: "tag", id: name, label: name, searchTarget };
+    }
     const tag = /^\/tags\/([^/]+)/.exec(path);
     if (tag) {
       const name = decodeURIComponent(tag[1]);
-      return { kind: "tag", id: name, label: name };
+      return { kind: "tag", id: name, label: name, searchTarget: "partial" };
     }
     const user = /^\/users\/(\d+)/.exec(path);
     if (user) {
@@ -62,6 +76,7 @@
       txt.textContent = target.kind === "tag" ? `HyperRank \u6392\u5E8F \xB7 ${truncate(target.label, 14)}` : "HyperRank \u6392\u5E8F \xB7 \u8BE5\u753B\u5E08";
     };
     btn.addEventListener("click", () => {
+      if (!chrome.runtime?.id) return;
       const target = currentTarget();
       if (!target) return;
       btn.disabled = true;
@@ -86,6 +101,13 @@
       }
     }, 800);
     window.addEventListener("popstate", sync);
+  }
+  installRelay();
+  function installRelay() {
+    const w = window;
+    if (w.__hyperrankRelayInstalled) return;
+    w.__hyperrankRelayInstalled = true;
+    if (!chrome.runtime?.id) return;
     chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       const m = msg;
       if (m?.__hyperrank === "ping") {
@@ -93,7 +115,10 @@
         return false;
       }
       if (m?.__hyperrank === "relay" && typeof m.path === "string") {
-        void relay(m.path, m.init).then(sendResponse);
+        void relay(m.path, m.init).then(
+          (r) => sendResponse(r),
+          (err) => sendResponse({ ok: false, status: 0, text: "", error: err?.message ?? String(err) })
+        );
         return true;
       }
       return false;
@@ -110,7 +135,8 @@
       method: init?.method ?? "GET",
       headers,
       credentials: "include",
-      body: init?.body
+      body: init?.body,
+      signal: AbortSignal.timeout(15e3)
     });
     const text = await res.text();
     return { ok: res.ok, status: res.status, text };
