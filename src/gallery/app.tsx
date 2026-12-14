@@ -22,6 +22,7 @@ import {
   type WorkColdRow,
 } from '../types';
 import { useVirtualGrid } from './use-virtual-grid';
+import { estimateEngineASec, estimateEngineBSec, fmtEta } from './estimate';
 import {
   clearViewHistory,
   flushViewHistory,
@@ -114,6 +115,7 @@ export function App() {
   const [showAuth, setShowAuth] = useState(false);
   const [showAdd, setShowAdd] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
+  const engineDefaulted = useRef(false);
   const [oauthMsg, setOauthMsg] = useState('');
   const [refreshToken, setRefreshToken] = useState('');
   const [callbackUrl, setCallbackUrl] = useState('');
@@ -244,6 +246,27 @@ export function App() {
     const res = await send({ type: map[action], key: activeKey });
     if (!res.ok) showToast('error', res.error ?? '操作失败');
   }
+
+  /** 从引擎 A 切到 B：先暂停当前 A 任务，再用智能同步续上（PID 去重，不会重复建库）。 */
+  async function switchToB(): Promise<void> {
+    if (!activeRef) return;
+    if (!auth.authorized) {
+      setShowAuth(true);
+      return;
+    }
+    if (task && (task.status === 'running' || task.status === 'queued')) {
+      await control('pause');
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    await startTask(activeRef, 'app', 'smart');
+  }
+
+  const taskEtaA =
+    task?.engine === 'web' && task.totalHint && task.totalHint > 0
+      ? estimateEngineASec(task.totalHint, settings.detailLimit)
+      : 0;
+  const taskEtaB = task?.totalHint && task.totalHint > 0 ? estimateEngineBSec(task.totalHint) : 0;
+  const unenrichedTotal = result?.unenrichedTotal ?? 0;
 
   /** 设置单集合上限覆盖：null=跟随全局，0=无上限 */
   async function setCollectionCap(value: number | null): Promise<void> {
@@ -378,6 +401,15 @@ export function App() {
   useEffect(() => {
     if (gridRef.current) gridRef.current.scrollTop = 0;
   }, [activeKey]);
+
+  // 引擎 B 已授权时默认用 B（30 倍请求效率）；用户之后仍可手动切回 A。
+  useEffect(() => {
+    if (engineDefaulted.current) return;
+    if (auth.authorized) {
+      engineDefaulted.current = true;
+      setEngineChoice('app');
+    }
+  }, [auth.authorized]);
 
   // filter -> query
   useEffect(() => {
@@ -642,10 +674,10 @@ export function App() {
 
             <div class="seg">
               <button class={engineChoice === 'web' ? 'on' : ''} onClick={() => setEngineChoice('web')}>
-                A · Web 快速
+                A · Web（免授权预览）
               </button>
               <button class={engineChoice === 'app' ? 'on' : ''} onClick={() => setEngineChoice('app')}>
-                B · App 全量
+                B · App（高速全量）
               </button>
             </div>
 
@@ -700,6 +732,25 @@ export function App() {
               </select>
             </div>
 
+            <div class="field">
+              <span title="引擎 A 逐条补详情的上限；0=只拉列表，最快">A 详情补全上限</span>
+              <select
+                class="select grow"
+                value={String(settings.detailLimit)}
+                onChange={(e) => {
+                  const v = Number((e.target as HTMLSelectElement).value);
+                  setSettings((prev) => ({ ...prev, detailLimit: v }));
+                  void send({ type: 'hr:save-settings', settings: { detailLimit: v } });
+                }}
+              >
+                <option value="0">0 · 仅列表（最快）</option>
+                <option value="300">300 条（约 9 分钟）</option>
+                <option value="600">600 条（约 18 分钟）</option>
+                <option value="1500">1500 条（约 45 分钟）</option>
+                <option value="3000">3000 条（约 90 分钟）</option>
+              </select>
+            </div>
+
             {activeKey ? (
               <div class="field">
                 <span title="只影响当前集合；覆盖全局上限">本集合上限</span>
@@ -740,6 +791,22 @@ export function App() {
                   {task.rateLimitMs ? ` · 节流 ${task.rateLimitMs}ms` : ''}
                   {task.cooldownMs ? ` · 冷却 ${Math.ceil(task.cooldownMs / 1000)}s` : ''}
                 </div>
+                {task.engine === 'web' &&
+                task.totalHint &&
+                task.totalHint > 0 &&
+                taskEtaA > 300 &&
+                (task.status === 'running' || task.status === 'queued' || task.status === 'paused') ? (
+                  <div class="note" style="margin:0">
+                    引擎 A 共 {fmtNum(task.totalHint)} 条，需逐条补{' '}
+                    {fmtNum(Math.min(task.totalHint, settings.detailLimit))} 条详情，预计约 {fmtEta(taskEtaA)}；
+                    引擎 B 约 {fmtEta(taskEtaB)}。
+                    <div class="row" style="margin-top:6px">
+                      <button class="btn sm primary" onClick={() => void switchToB()}>
+                        {auth.authorized ? '改用引擎 B 极速抓取' : '先授权引擎 B'}
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
                 {task.status === 'paused' && task.pauseReason === 'limit_reached' ? (
                   <div class="row" style="gap:6px;flex-wrap:wrap">
                     {nextCap > 0 ? (
@@ -1042,6 +1109,20 @@ export function App() {
             </span>
           </div>
 
+          {unenrichedTotal > 0 ? (
+            <div
+              class="note"
+              style="margin:8px 16px 0;display:flex;align-items:center;gap:10px;flex-wrap:wrap"
+            >
+              <span>
+                当前有 {fmtNum(unenrichedTotal)} 条作品尚未补全收藏数，按人气排序时已排在末尾（不是 0 收藏）。
+              </span>
+              <button class="btn sm" onClick={() => void switchToB()}>
+                {auth.authorized ? '用引擎 B 极速补全' : '先授权引擎 B 补全'}
+              </button>
+            </div>
+          ) : null}
+
           <div class="grid" ref={gridRef} onClick={() => setSelectedIndex(null)}>
             {booting ? (
               <div class="empty">
@@ -1100,6 +1181,7 @@ export function App() {
           onClose={() => setSelectedIndex(null)}
           onBookmark={() => void toggleBookmark(selectedRow)}
           onBlock={() => void blockArtist(selectedRow)}
+          unenriched={selectedRow ? !!result?.unenrichedIds?.includes(selectedRow.id) : false}
         />
       ) : null}
 
@@ -1222,6 +1304,12 @@ export function App() {
                 例如 <code>黒ストッキング 足</code> 会同时要求两个标签（各自按所选范围匹配）。
               </div>
             ) : null}
+            {engineChoice === 'web' ? (
+              <div class="note">
+                引擎 A 会为每条作品单独补详情（约 1.8 秒/条）；当前上限 {settings.detailLimit} 条约需{' '}
+                {fmtEta(estimateEngineASec(Math.max(1, settings.detailLimit), settings.detailLimit))}。大 Tag 建议切引擎 B。
+              </div>
+            ) : null}
             {engineChoice === 'app' ? (
               <div class="field">
                 <span>B 模式</span>
@@ -1236,7 +1324,7 @@ export function App() {
               </div>
             ) : null}
             <div class="note">
-              当前引擎：<b>{engineChoice === 'app' ? `B · App API（${bMode === 'essence' ? '精华：桶 + 近 90 天' : '全量历史'}）` : 'A · Web 快速'}</b>
+              当前引擎：<b>{engineChoice === 'app' ? `B · App API（${bMode === 'essence' ? '精华：桶 + 近 90 天' : '全量历史'}）` : 'A · Web（免授权预览）'}</b>
               。可以稍后在左侧切换。引擎 A 需要浏览器里已登录 www.pixiv.net；引擎 B 需要先授权。
             </div>
             <div class="row">
@@ -1303,6 +1391,7 @@ interface GridProps {
 function GridBody(props: GridProps) {
   const { result, cache, selectedIndex, foldMap, containerRef, onVisible, onOpen, paused, onExternalOpen } = props;
   const vg = useVirtualGrid(result.ids.length, containerRef as never);
+  const unenriched = useMemo(() => new Set(result.unenrichedIds ?? []), [result]);
 
   useEffect(() => {
     onVisible(vg.startIndex, vg.endIndex);
@@ -1350,6 +1439,7 @@ function GridBody(props: GridProps) {
             imgH={vg.imgH}
             selected={selectedIndex === slot.index}
             folded={row ? foldMap.get(row.userId) ?? 0 : 0}
+            unenriched={unenriched.has(id)}
             onOpen={() => onOpen(slot.index)}
           />
         );
@@ -1365,10 +1455,12 @@ function Card(props: {
   selected: boolean;
   folded: number;
   onOpen: () => void;
+  /** 引擎 A 未补全收藏数：显示 ♥ — 而不是 ♥ 0 */
+  unenriched?: boolean;
   /** 历史视图用：替代收藏数显示相对观看时间 */
   subText?: string;
 }) {
-  const { slot, row, imgH, selected, folded, onOpen, subText } = props;
+  const { slot, row, imgH, selected, folded, onOpen, subText, unenriched } = props;
   return (
     <div
       class={`card ${selected ? 'selected' : ''}`}
@@ -1400,7 +1492,12 @@ function Card(props: {
         <div class="title">{row?.title ?? '加载中…'}</div>
         <div class="sub">
           <span class="artist">{row?.userName ?? ''}</span>
-          <span class="bm">{subText ?? `♥ ${row ? fmtNum(row.bookmarks) : '—'}`}</span>
+          <span
+            class="bm"
+            title={unenriched ? '引擎 A 尚未补全收藏数（不是 0 收藏）' : undefined}
+          >
+            {subText ?? (unenriched ? '♥ —' : `♥ ${row ? fmtNum(row.bookmarks) : '—'}`)}
+          </span>
         </div>
       </div>
     </div>
@@ -1604,8 +1701,9 @@ function DetailModal(props: {
   onClose: () => void;
   onBookmark: () => void;
   onBlock: () => void;
+  unenriched?: boolean;
 }) {
-  const { row, folded, onClose, onBookmark, onBlock } = props;
+  const { row, folded, onClose, onBookmark, onBlock, unenriched } = props;
   const src = upgradeThumb(row.thumbUrl);
   return (
     <div class="mask" onClick={(e) => e.target === e.currentTarget && onClose()}>
@@ -1615,7 +1713,13 @@ function DetailModal(props: {
           <h3>{row.title}</h3>
           <div class="kv">
             <span>画师：<b>{row.userName || row.userId}</b></span>
-            <span>收藏：<b>♥ {fmtNum(row.bookmarks)}</b>{row.views ? ` · 浏览 ${fmtNum(row.views)}` : ''}</span>
+            {unenriched ? (
+              <span style="color:var(--warn)">
+                收藏数：<b>未补全</b>（引擎 A 只抓了列表，不是 0 收藏；可在提示条用引擎 B 补全）
+              </span>
+            ) : (
+              <span>收藏：<b>♥ {fmtNum(row.bookmarks)}</b>{row.views ? ` · 浏览 ${fmtNum(row.views)}` : ''}</span>
+            )}
             <span>投稿：<b>{fmtDate(row.createdAt)}</b> · {row.width}×{row.height}</span>
             <span>
               类型：<b>{row.illustType === 2 ? '动图' : row.illustType === 1 ? '漫画' : '插画'}</b>

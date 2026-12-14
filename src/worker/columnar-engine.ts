@@ -31,6 +31,10 @@ export interface QueryResult {
   indices: Uint32Array;
   ids: Uint32Array;
   totalMatched: number;
+  /** 整个集合里收藏数未补全的行数（引擎 A 列表数据） */
+  unenrichedTotal: number;
+  /** 本次结果中收藏数未补全的 PID（已按折叠后的顺序） */
+  unenrichedIds: Uint32Array;
   collapsedArtistCounts?: Map<number, number>;
   elapsedMs: number;
 }
@@ -70,6 +74,8 @@ function permuteU8(src: Uint8Array, order: Uint32Array, n: number, capacity: num
 export class ColumnarEngine {
   public capacity: number;
   public count = 0;
+  /** 收藏数未补全的行数（O(1) 维护，避免每次查询全表扫描） */
+  public unenrichedCount = 0;
 
   // 核心列式内存（每行 28 Bytes 数据 + 4 Bytes 对齐，12 万行 ≈ 3.4 MB）
   public ids: Uint32Array;
@@ -205,17 +211,30 @@ export class ColumnarEngine {
     const prevPageCount = this.pageCount[row];
     const prevFlags = this.flags[row];
 
+    // 引擎 A 的列表记录带 STATS_UNENRICHED 位、收藏数为 0；不要让它们覆盖已经补全过的行。
+    const incomingUnenriched = (r.flags & WorkFlags.STATS_UNENRICHED) !== 0;
+    const keepStats = !isNew && (prevFlags & WorkFlags.STATS_UNENRICHED) === 0 && incomingUnenriched;
+
     this.userIds[row] = r.userId;
-    // 保护已有精确收藏数不被列表接口的 0 覆盖
-    if (r.bookmarks > 0 || this.bookmarks[row] === 0) this.bookmarks[row] = r.bookmarks;
-    if (r.views > 0 || this.views[row] === 0) this.views[row] = r.views;
+    if (!keepStats) {
+      // 保护已有精确收藏数不被列表接口的 0 覆盖
+      if (r.bookmarks > 0 || this.bookmarks[row] === 0) this.bookmarks[row] = r.bookmarks;
+      if (r.views > 0 || this.views[row] === 0) this.views[row] = r.views;
+    }
     this.createdAt[row] = r.createdAt;
     this.width[row] = Math.min(65535, Math.max(0, r.width)) >>> 0;
     this.height[row] = Math.min(65535, Math.max(0, r.height)) >>> 0;
     this.pageCount[row] = Math.min(65535, Math.max(0, r.pageCount)) >>> 0;
-    // 详情刷新时并不知道“当前用户是否已收藏”，保留已有的 IS_BOOKMARKED 位
+    // 详情刷新时并不知道“当前用户是否已收藏”，保留已有的 IS_BOOKMARKED 位。
+    // keepStats 时也不要把已补全的 STATS_UNENRICHED 位重新打开。
     const keepBookmarked = this.flags[row] & WorkFlags.IS_BOOKMARKED;
-    this.flags[row] = (r.flags & ~WorkFlags.IS_BOOKMARKED) | keepBookmarked;
+    const incomingFlags = keepStats ? r.flags & ~WorkFlags.STATS_UNENRICHED : r.flags;
+    const nextFlags = (incomingFlags & ~WorkFlags.IS_BOOKMARKED) | keepBookmarked;
+    this.flags[row] = nextFlags;
+    const wasUnenriched = (prevFlags & WorkFlags.STATS_UNENRICHED) !== 0;
+    const isUnenriched = (nextFlags & WorkFlags.STATS_UNENRICHED) !== 0;
+    if (isUnenriched && !wasUnenriched) this.unenrichedCount++;
+    else if (!isUnenriched && wasUnenriched) this.unenrichedCount--;
 
     const changed =
       !isNew &&
@@ -246,6 +265,7 @@ export class ColumnarEngine {
 
   public clear(): void {
     this.count = 0;
+    this.unenrichedCount = 0;
     this.pidToRow.clear();
     this.ids.fill(0);
     this.userIds.fill(0);
@@ -351,8 +371,11 @@ export class ColumnarEngine {
     readU16(this.height);
     readU16(this.pageCount);
     this.flags.set(new Uint8Array(buf, offset, n));
-
-    for (let i = 0; i < n; i++) this.pidToRow.set(this.ids[i], i);
+    this.unenrichedCount = 0;
+    for (let i = 0; i < n; i++) {
+      this.pidToRow.set(this.ids[i], i);
+      if ((this.flags[i] & WorkFlags.STATS_UNENRICHED) !== 0) this.unenrichedCount++;
+    }
   }
 
   /** 主查询入口：过滤 + O(N) 基数排序 + 可选单画师折叠。 */
@@ -361,8 +384,16 @@ export class ColumnarEngine {
     const n = this.count;
 
     if (n === 0) {
-      return { indices: new Uint32Array(0), ids: new Uint32Array(0), totalMatched: 0, elapsedMs: 0 };
+      return {
+        indices: new Uint32Array(0),
+        ids: new Uint32Array(0),
+        totalMatched: 0,
+        unenrichedTotal: 0,
+        unenrichedIds: new Uint32Array(0),
+        elapsedMs: 0,
+      };
     }
+    const unenrichedTotal = this.unenrichedCount;
 
     // 1. 位掩码禁止项
     let forbiddenMask = 0;
@@ -389,6 +420,8 @@ export class ColumnarEngine {
       indices: new Uint32Array(0),
       ids: new Uint32Array(0),
       totalMatched: 0,
+      unenrichedTotal,
+      unenrichedIds: new Uint32Array(0),
       elapsedMs: now() - t0,
     });
 
@@ -453,6 +486,7 @@ export class ColumnarEngine {
 
     // 4. 紧凑循环过滤（无对象分配）
     let matchCount = 0;
+    let matchedUnenriched = 0;
     for (let r = 0; r < n; r++) {
       if (hasInclude && (this.includeBits[r >>> 5] & (1 << (r & 31))) === 0) continue;
       if (hasExclude && (this.excludeBits[r >>> 5] & (1 << (r & 31))) !== 0) continue;
@@ -460,6 +494,8 @@ export class ColumnarEngine {
       const f = this.flags[r];
       if ((f & forbiddenMask) !== 0) continue;
       if ((f & requireMask) !== requireMask) continue;
+      // 收藏数未补全的行不参与“最低收藏数”筛选（未知不等于 0）
+      if (minBm > 0 && (f & WorkFlags.STATS_UNENRICHED) !== 0) continue;
       if (this.bookmarks[r] < minBm) continue;
 
       const ts = this.createdAt[r];
@@ -476,6 +512,7 @@ export class ColumnarEngine {
       if (blockedUsers && blockedUsers.has(this.userIds[r])) continue;
 
       this.matchBuf[matchCount++] = r;
+      if ((f & WorkFlags.STATS_UNENRICHED) !== 0) matchedUnenriched++;
     }
 
     // 5. 决定排序键（非负 Float32 按位直接复用 Uint32 基数排序）
@@ -510,8 +547,36 @@ export class ColumnarEngine {
       sortKeys = this.scoresU32;
     }
 
-    // 6. 零 GC 间接基数排序（严格降序）
-    const sorted = this.radixSortDesc(this.matchBuf, matchCount, sortKeys);
+    // 6. 零 GC 间接基数排序（严格降序）。
+    // 引擎 A 未补全收藏数的行不能按 0 参与人气排序，先分区：已补全在前，未补全按时间倒序垫后。
+    let sorted: Uint32Array;
+    if (filter.sortMode !== 'date' && matchedUnenriched > 0) {
+      const un = new Uint32Array(matchCount);
+      let enrichedCount = 0;
+      let unCount = 0;
+      for (let i = 0; i < matchCount; i++) {
+        const r = this.matchBuf[i];
+        if ((this.flags[r] & WorkFlags.STATS_UNENRICHED) !== 0) un[unCount++] = r;
+        else this.matchBuf[enrichedCount++] = r;
+      }
+      if (unCount === 0) {
+        sorted = this.radixSortDesc(this.matchBuf, matchCount, sortKeys);
+      } else if (enrichedCount === 0) {
+        const slice = un.subarray(0, unCount);
+        slice.sort((a, b) => this.createdAt[b] - this.createdAt[a]);
+        sorted = slice;
+      } else {
+        const enrichedSorted = this.radixSortDesc(this.matchBuf, enrichedCount, sortKeys);
+        const slice = un.subarray(0, unCount);
+        slice.sort((a, b) => this.createdAt[b] - this.createdAt[a]);
+        const combined = new Uint32Array(matchCount);
+        combined.set(enrichedSorted.subarray(0, enrichedCount));
+        combined.set(slice, enrichedCount);
+        sorted = combined;
+      }
+    } else {
+      sorted = this.radixSortDesc(this.matchBuf, matchCount, sortKeys);
+    }
 
     // 7. 可选 O(N) 单画师折叠
     let finalCount = matchCount;
@@ -542,16 +607,31 @@ export class ColumnarEngine {
     // 8. 复制结果供 postMessage Transferable 零拷贝发回主线程
     const outIndices = new Uint32Array(finalCount);
     const outIds = new Uint32Array(finalCount);
-    for (let i = 0; i < finalCount; i++) {
-      const r = finalRows[i];
-      outIndices[i] = r;
-      outIds[i] = this.ids[r];
+    let unenrichedIds = new Uint32Array(0);
+    if (matchedUnenriched > 0) {
+      const buf = new Uint32Array(finalCount);
+      let unenrichedKept = 0;
+      for (let i = 0; i < finalCount; i++) {
+        const r = finalRows[i];
+        outIndices[i] = r;
+        outIds[i] = this.ids[r];
+        if ((this.flags[r] & WorkFlags.STATS_UNENRICHED) !== 0) buf[unenrichedKept++] = this.ids[r];
+      }
+      unenrichedIds = buf.subarray(0, unenrichedKept);
+    } else {
+      for (let i = 0; i < finalCount; i++) {
+        const r = finalRows[i];
+        outIndices[i] = r;
+        outIds[i] = this.ids[r];
+      }
     }
 
     return {
       indices: outIndices,
       ids: outIds,
       totalMatched: matchCount,
+      unenrichedTotal,
+      unenrichedIds,
       collapsedArtistCounts,
       elapsedMs: now() - t0,
     };

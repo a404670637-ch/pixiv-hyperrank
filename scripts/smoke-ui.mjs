@@ -74,7 +74,11 @@ const seedScript = `(async () => {
     ids[i] = 900000 + i; users[i] = 1 + (i % 20); bm[i] = (i * 37) % 5000;
     views[i] = bm[i] * 9 + 100; created[i] = now - i * 3600;
     w[i] = 800 + (i % 4) * 100; h[i] = 600 + (i % 3) * 200; pc[i] = i % 5 === 0 ? 12 : 1;
-    flags[i] = (i % 17 === 0 ? 1 : 0) | (i % 23 === 0 ? 4 : 0) | (i % 11 === 0 ? 8 : 0);
+    flags[i] =
+      (i % 17 === 0 ? 1 : 0) |
+      (i % 23 === 0 ? 4 : 0) |
+      (i % 11 === 0 ? 8 : 0) |
+      (i === 1 ? 64 : 0); // 一条“引擎 A 未补全收藏数”记录
   }
   const snap = new ArrayBuffer(12 + N * 28);
   const hdr = new Uint32Array(snap, 0, 3); hdr[0] = 0x50585343; hdr[1] = 1; hdr[2] = N;
@@ -231,6 +235,7 @@ try {
         bodyHasDemo: document.body.innerText.includes('Demo'),
         hittest: document.body.innerText.includes('550'),
         hasLimitUi: document.body.innerText.includes('本 Tag 无上限并继续'),
+        hasUnenriched: document.body.innerText.includes('尚未补全收藏数'),
         firstTitle: document.querySelector('.card .title')?.textContent ?? '',
         hasSkel: !!document.querySelector('.skel'),
         hasHistory: !!panel,
@@ -254,7 +259,7 @@ try {
 
   const parsed = JSON.parse(check.result.value);
   const walVisible = String(parsed.firstTitle).startsWith('增量作品');
-  const ok = parsed.cards > 5 && parsed.bodyHasDemo && parsed.hittest && walVisible && parsed.hasLimitUi && parsed.hasHistory && parsed.historyCards >= 4 && parsed.historyJustNow && errs.length === 0;
+  const ok = parsed.cards > 5 && parsed.bodyHasDemo && parsed.hittest && walVisible && parsed.hasLimitUi && parsed.hasUnenriched && parsed.hasHistory && parsed.historyCards >= 4 && parsed.historyJustNow && errs.length === 0;
   console.log('[wal-visible]', walVisible, '| [history]', parsed.hasHistory, parsed.historyCards);
   console.log(ok ? '\nUI 冒烟通过' : '\nUI 冒烟失败');
   process.exitCode = ok ? 0 : 1;

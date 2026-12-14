@@ -54,6 +54,7 @@ export function fromWebItem(item: WebIllustItem, translations?: WebTagTranslatio
     isAI,
     suspectedAI: false,
     bookmarked: item.bookmarkData?.isBookmarked === true,
+    statsUnenriched: true,
     tags,
     aliases: webAliases(tags, translations),
   };

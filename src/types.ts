@@ -82,6 +82,8 @@ export interface WorkRecord {
   isAI: boolean;
   suspectedAI: boolean;
   bookmarked: boolean;
+  /** 引擎 A 列表数据：收藏/浏览数未补全（不是真实 0） */
+  statsUnenriched?: boolean;
   tags: string[];
   /** 与 tags 平行的别名列表（官方 translated_name / Web tagTranslation） */
   aliases?: string[][];
@@ -160,6 +162,8 @@ export interface TaskCheckpoint {
   pauseReason?: 'limit_reached' | 'budget_reached';
   /** 本轮已发出的请求数（含重试/探针），用于预算展示 */
   requests?: number;
+  /** 引擎 A 第一页返回的总数，供 UI 估算详情补全耗时 */
+  totalHint?: number;
 }
 
 export interface CollectionMeta {
@@ -193,7 +197,7 @@ export interface Settings {
 export const DEFAULT_SETTINGS: Settings = {
   defaultEngine: 'web',
   maxWorksPerCollection: 300_000,
-  detailLimit: 3_000,
+  detailLimit: 300,
   aiHeuristic: true,
   autoRelayTab: true,
   maxRequestsPerRun: 2_500,
@@ -252,6 +256,10 @@ export interface QueryResultLite {
   indices: Uint32Array;
   totalMatched: number;
   elapsedMs: number;
+  /** 整个集合中收藏数未补全的行数 */
+  unenrichedTotal?: number;
+  /** 本次结果中收藏数未补全的 PID（UI 显示 ♥ —） */
+  unenrichedIds?: Uint32Array;
   collapsed: Array<[number, number]>;
 }
 
@@ -332,9 +340,13 @@ export enum WorkFlags {
   IS_BOOKMARKED = 1 << 3,
   IS_UGOIRA = 1 << 4,
   IS_MANGA = 1 << 5,
+  /** 引擎 A 只拿到列表、收藏/浏览数尚未补全（不是 0） */
+  STATS_UNENRICHED = 1 << 6,
 }
 
-export function computeFlags(w: Pick<WorkRecord, 'isAI' | 'suspectedAI' | 'xRestrict' | 'bookmarked' | 'illustType' | 'pageCount'>): number {
+export function computeFlags(
+  w: Pick<WorkRecord, 'isAI' | 'suspectedAI' | 'xRestrict' | 'bookmarked' | 'illustType' | 'pageCount' | 'statsUnenriched'>,
+): number {
   let f = 0;
   if (w.isAI) f |= WorkFlags.IS_AI;
   if (w.suspectedAI) f |= WorkFlags.IS_SUSPECTED_AI;
@@ -342,6 +354,7 @@ export function computeFlags(w: Pick<WorkRecord, 'isAI' | 'suspectedAI' | 'xRest
   if (w.bookmarked) f |= WorkFlags.IS_BOOKMARKED;
   if (w.illustType === 2) f |= WorkFlags.IS_UGOIRA;
   if (w.illustType === 1 || w.pageCount > 1) f |= WorkFlags.IS_MANGA;
+  if (w.statsUnenriched) f |= WorkFlags.STATS_UNENRICHED;
   return f;
 }
 

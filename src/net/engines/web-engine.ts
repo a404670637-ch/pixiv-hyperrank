@@ -135,6 +135,7 @@ export async function runWebEngine(ref: CollectionRef, ctx: EngineContext): Prom
       isAI: false,
       suspectedAI: false,
       bookmarked: false,
+      statsUnenriched: true,
       tags: [],
     }));
     const added = await ctx.ingest(placeholders);
@@ -165,6 +166,7 @@ export async function runWebEngine(ref: CollectionRef, ctx: EngineContext): Prom
   ctx.checkAbort();
   await absorb(first.items, ctx, first.translations);
   const total = first.total;
+  ctx.task.totalHint = total;
   const small = total > 0 && total <= SMALL_TAG_LIMIT;
   const detailIds: number[] = first.items.map((it) => Number(it.id));
   await ctx.report({ offset: 1, message: small ? `小中 Tag（${total} 条）` : `大 Tag（${total} 条），走阶梯桶` });

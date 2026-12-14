@@ -157,10 +157,12 @@ function handle(req: WorkerOp): { result: unknown; transfer?: Transferable[] } {
           ids: result.ids,
           indices: result.indices,
           totalMatched: result.totalMatched,
+          unenrichedTotal: result.unenrichedTotal,
+          unenrichedIds: result.unenrichedIds,
           elapsedMs: result.elapsedMs,
           collapsed,
         },
-        transfer: [result.ids.buffer, result.indices.buffer],
+        transfer: [result.ids.buffer, result.indices.buffer, result.unenrichedIds.buffer],
       };
     }
     case 'export': {

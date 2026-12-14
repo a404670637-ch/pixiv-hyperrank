@@ -14,6 +14,11 @@ export async function getSettings(): Promise<Settings> {
     settings.maxWorksPerCollection = DEFAULT_SETTINGS.maxWorksPerCollection;
     await setMeta(KEY, settings);
   }
+  // 迁移：旧版 A 详情上限 3000 没有 UI 入口，默认降到 300（用户仍可在 UI 调回）
+  if (settings.detailLimit === 3_000) {
+    settings.detailLimit = DEFAULT_SETTINGS.detailLimit;
+    await setMeta(KEY, settings);
+  }
   return settings;
 }
 
