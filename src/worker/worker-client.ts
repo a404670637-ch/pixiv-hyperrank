@@ -1,7 +1,7 @@
 // 主线程侧的 Worker RPC 封装。所有 op 都有类型约束，失败会抛错。
 
 import type { WorkerOp, WorkerStats } from './query.worker';
-import type { BookmarkScope, GalleryFilter, MuteRules, QueryResultLite, WorkRecord } from '../types';
+import type { BookmarkScope, FollowFeedScope, GalleryFilter, MuteRules, QueryResultLite, WorkRecord } from '../types';
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 type Op = DistributiveOmit<WorkerOp, 'id'>;
@@ -80,6 +80,10 @@ export class QueryWorkerClient {
 
   setBookmarkScope(scope: BookmarkScope | null): Promise<{ set: boolean }> {
     return this.call({ op: 'setBookmarkScope', scope });
+  }
+
+  setFollowScope(scope: FollowFeedScope | null): Promise<{ set: boolean }> {
+    return this.call({ op: 'setFollowScope', scope });
   }
 
   hasPids(ids: number[]): Promise<boolean[]> {

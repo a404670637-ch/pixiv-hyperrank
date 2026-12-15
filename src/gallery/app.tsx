@@ -36,9 +36,11 @@ import {
   DEFAULT_SETTINGS,
   bookmarkCollectionKey,
   collectionKeyOf,
+  followFeedCollectionKey,
   emptyMuteRules,
   normalizeSearchQuery,
   type SearchTarget,
+  type ArtistGroup,
   type AuthState,
   type BookmarkGroup,
   type BookmarkGroupMode,
@@ -49,6 +51,9 @@ import {
   type CollectionMeta,
   type CollectionRef,
   type EngineBMode,
+  type FollowFeedScope,
+  type FollowingArtistRecord,
+  type FollowingMirrorState,
   type EngineKind,
   type GalleryFilter,
   type QueryResultLite,
@@ -59,6 +64,18 @@ import {
   type TaskCheckpoint,
   type WorkColdRow,
 } from '../types';
+import {
+  allGroupedArtistIds,
+  createArtistGroup,
+  deleteArtistGroup,
+  ensureFollowingMirror,
+  getFollowingMirror,
+  loadArtistGroups,
+  loadFollowingMirrors,
+  renameArtistGroup,
+  saveFollowingMirror,
+  setArtistGroupMembership,
+} from '../storage/following';
 import {
   allGroupedPids,
   createBookmarkGroup,
@@ -188,6 +205,24 @@ export function App() {
   const [groupPickerPid, setGroupPickerPid] = useState<number | null>(null);
   const [batchMode, setBatchMode] = useState(false);
   const [batchSelected, setBatchSelected] = useState<Set<number>>(new Set());
+  const [followingMirror, setFollowingMirrorState] = useState<FollowingMirrorState | null>(null);
+  const followingMirrorRef = useRef<FollowingMirrorState | null>(null);
+  const [followVis, setFollowVisState] = useState<'all' | 'public' | 'private'>('all');
+  const followVisRef = useRef<'all' | 'public' | 'private'>('all');
+  const [artistGroups, setArtistGroupsState] = useState<ArtistGroup[]>([]);
+  const artistGroupsRef = useRef<ArtistGroup[]>([]);
+  const [artistGroupMode, setArtistGroupModeState] = useState<'all' | 'ungrouped' | 'group'>('all');
+  const artistGroupModeRef = useRef<'all' | 'ungrouped' | 'group'>('all');
+  const [artistGroupId, setArtistGroupIdState] = useState<string | null>(null);
+  const artistGroupIdRef = useRef<string | null>(null);
+  const [showUnfollowed, setShowUnfollowedState] = useState(false);
+  const showUnfollowedRef = useRef(false);
+  const [showFollowManage, setShowFollowManage] = useState(false);
+  const [followManageTab, setFollowManageTab] = useState<'artists' | 'groups'>('artists');
+  const [followSearch, setFollowSearch] = useState('');
+  const [followFilter, setFollowFilter] = useState<'all' | 'public' | 'private' | 'ungrouped' | 'unfollowed'>('all');
+  const [newArtistGroupName, setNewArtistGroupName] = useState('');
+  const [artistPickerUid, setArtistPickerUid] = useState<number | null>(null);
   const [searchHistory, setSearchHistory] = useState<SearchHistoryItem[]>([]);
   const [showPresets, setShowPresets] = useState(false);
   const [presetName, setPresetName] = useState('');
@@ -280,9 +315,11 @@ export function App() {
       });
       // 快照装载/WAL 回放完成后，把全局屏蔽规则交给 Worker 重建位图；之后再查询
       await w.setMuteRules(muteRulesRef.current);
-      // 收藏夹视图：从 meta 侧表恢复镜像/分组，并把 scope 位图交给 Worker
+      // 收藏夹/关注新作视图：从 meta 侧表恢复镜像/分组，并把 scope 交给 Worker
       await loadBookmarkMetaFor(key);
+      await loadFollowMetaFor(key);
       await applyBookmarkScope();
+      await applyFollowScope();
       setStats(st);
       coldCache.current.clear();
       setCacheVersion((v) => v + 1);
@@ -748,6 +785,32 @@ export function App() {
   // 有效条数 = 集合总数 - 已取消收藏；公开 = 有效 - 私密（均只用于状态条估算）
   const bookmarkTotal = Math.max(0, (activeMeta?.count ?? stats?.count ?? 0) - bookmarkRemoved);
   const bookmarkPublic = Math.max(0, bookmarkTotal - bookmarkPrivate);
+  const isFollowView = activeRef?.kind === 'follow_feed' || (activeKey?.startsWith('follow_feed:') ?? false);
+  const followCollection = collections.find((c) => c.kind === 'follow_feed') ?? null;
+  const followArtists = followingMirror?.artists ?? [];
+  const followActiveArtists = followArtists.filter((a) => !a.unfollowedAt);
+  const followPublicCount = followActiveArtists.filter((a) => a.restrict === 'public').length;
+  const followPrivateCount = followActiveArtists.filter((a) => a.restrict === 'private').length;
+  const followUnfollowedCount = followArtists.length - followActiveArtists.length;
+  const followLastSynced = followingMirror?.feedState?.lastSyncedAt ?? 0;
+  const followArtistsFiltered = followArtists.filter((a) => {
+    const q = followSearch.trim().toLowerCase();
+    if (
+      q &&
+      !(
+        a.userName.toLowerCase().includes(q) ||
+        (a.account ?? '').toLowerCase().includes(q) ||
+        String(a.userId).includes(q)
+      )
+    ) {
+      return false;
+    }
+    if (followFilter === 'public' && a.restrict !== 'public') return false;
+    if (followFilter === 'private' && a.restrict !== 'private') return false;
+    if (followFilter === 'unfollowed' && !a.unfollowedAt) return false;
+    if (followFilter === 'ungrouped' && artistGroups.some((g) => g.userIds.includes(a.userId))) return false;
+    return true;
+  });
 
   // ------------------------------------------------------------------ render
   return (
@@ -762,7 +825,7 @@ export function App() {
         <div class="pill">
           <span class="dot" style={activeRef ? 'background:#38c6ff' : ''} />
           {activeRef
-            ? `${activeRef.kind === 'tag' ? 'Tag' : activeRef.kind === 'artist' ? '画师' : '收藏夹'} · ${activeRef.label}`
+            ? `${activeRef.kind === 'tag' ? 'Tag' : activeRef.kind === 'artist' ? '画师' : activeRef.kind === 'bookmarks' ? '收藏夹' : '关注新作'} · ${activeRef.label}`
             : '未选择集合'}
         </div>
 
@@ -804,7 +867,7 @@ export function App() {
                       void loadCollection(c.key);
                     }}
                   >
-                    <div class="ico">{c.kind === 'tag' ? '#' : c.kind === 'artist' ? '👤' : '⭐'}</div>
+                    <div class="ico">{c.kind === 'tag' ? '#' : c.kind === 'artist' ? '👤' : c.kind === 'bookmarks' ? '⭐' : '👥'}</div>
                     <div class="meta">
                       <div class="label">{c.label}</div>
                       <div class="sub">
@@ -827,6 +890,9 @@ export function App() {
             </div>
             <button class="btn sm ghost" style="margin-top:8px;width:100%" onClick={() => void openBookmarks()}>
               ⭐ 我的收藏夹{bookmarkCollection ? `（${fmtNum(bookmarkCollection.count)}）` : ''}
+            </button>
+            <button class="btn sm ghost" style="width:100%" onClick={() => void openFollowFeed()}>
+              👥 关注新作{followCollection ? `（${fmtNum(followCollection.count)}）` : ''}
             </button>
             <button class="btn sm ghost" style="width:100%" onClick={() => setShowHistory(true)}>
               🕘 浏览历史（保留 1 年）
@@ -1400,6 +1466,105 @@ export function App() {
               ) : null}
             </>
           ) : null}
+          {isFollowView ? (
+            <>
+              <div class="bookmark-bar">
+                <div class="bookmark-title">
+                  <b>👥 关注新作</b>
+                  <span class="bookmark-meta">
+                    已归档 {fmtNum(activeMeta?.count ?? stats?.count ?? 0)} 条 · 关注 {fmtNum(followActiveArtists.length)} 位（公开{' '}
+                    {fmtNum(followPublicCount)} / 私密 {fmtNum(followPrivateCount)}）
+                    {followUnfollowedCount > 0 ? ` · 已取关 ${fmtNum(followUnfollowedCount)} 位` : ''}
+                    {followLastSynced ? ` · 上次同步 ${fmtRelative(followLastSynced * 1000)}` : ' · 尚未同步'}
+                  </span>
+                </div>
+                <div class="seg mute-tabs" role="group" aria-label="关注可见性">
+                  <button class={followVis === 'all' ? 'on' : ''} onClick={() => changeFollowVis('all')}>全部</button>
+                  <button class={followVis === 'public' ? 'on' : ''} onClick={() => changeFollowVis('public')}>公开关注</button>
+                  <button class={followVis === 'private' ? 'on' : ''} onClick={() => changeFollowVis('private')}>私密关注</button>
+                </div>
+                <div class="field bookmark-toggle" style="flex:0 0 auto">
+                  <span>包含私密关注</span>
+                  <span
+                    class={`switch ${followingMirror?.includePrivate !== false ? 'on' : ''}`}
+                    onClick={() => void toggleIncludePrivateFollow()}
+                    title="关闭后下次同步关注列表与新作时不再请求私密部分；已归档作品保留"
+                  />
+                </div>
+                <div class="field bookmark-toggle" style="flex:0 0 auto">
+                  <span>显示已取关</span>
+                  <span
+                    class={`switch ${showUnfollowed ? 'on' : ''}`}
+                    onClick={() => toggleShowUnfollowed()}
+                    title="默认只看仍在关注画师的作品；取关画师的历史作品仍保留在本地"
+                  />
+                </div>
+                <div class="top-spacer" />
+                {taskRunning ? (
+                  <>
+                    <button class="btn sm" onClick={() => void control('pause')}>暂停</button>
+                    <button class="btn sm danger" onClick={() => void control('cancel')}>取消</button>
+                  </>
+                ) : task && (task.status === 'paused' || task.status === 'error' || task.status === 'cancelled') ? (
+                  <button class="btn sm" onClick={() => void control('resume')}>继续</button>
+                ) : null}
+                {auth.authorized ? (
+                  <>
+                    <button class="btn sm primary" onClick={() => void syncFollowFeed('smart')} disabled={taskRunning}>同步新作</button>
+                    <button class="btn sm" onClick={() => void syncFollowFeed('full')} disabled={taskRunning}>完整刷新</button>
+                  </>
+                ) : (
+                  <button class="btn sm primary" onClick={() => setShowAuth(true)}>去授权引擎 B</button>
+                )}
+                <button
+                  class="btn sm"
+                  onClick={() => {
+                    setFollowManageTab('artists');
+                    setShowFollowManage(true);
+                  }}
+                >
+                  管理画师与分组
+                </button>
+              </div>
+              {followingMirror ? (
+                <div class="bookmark-groups">
+                  <div class="seg mute-tabs" role="group" aria-label="画师分组">
+                    <button class={artistGroupMode === 'all' ? 'on' : ''} onClick={() => changeArtistGroup('all', null)}>全部画师</button>
+                    <button class={artistGroupMode === 'ungrouped' ? 'on' : ''} onClick={() => changeArtistGroup('ungrouped', null)}>未分组</button>
+                    {artistGroups.map((g) => (
+                      <button
+                        key={g.id}
+                        class={artistGroupMode === 'group' && artistGroupId === g.id ? 'on' : ''}
+                        onClick={() => changeArtistGroup('group', g.id)}
+                        title={`${g.name}：${g.userIds.length} 位画师`}
+                      >
+                        {g.name} ({g.userIds.length})
+                      </button>
+                    ))}
+                  </div>
+                  <div class="top-spacer" />
+                  <button
+                    class="btn sm ghost"
+                    onClick={() => {
+                      setFollowManageTab('groups');
+                      setShowFollowManage(true);
+                    }}
+                  >
+                    ＋ 新建分组
+                  </button>
+                  <button
+                    class="btn sm ghost"
+                    onClick={() => {
+                      setFollowManageTab('artists');
+                      setShowFollowManage(true);
+                    }}
+                  >
+                    管理画师
+                  </button>
+                </div>
+              ) : null}
+            </>
+          ) : null}
           <div class="statsbar">
             <span class="stat accent">
               <b>{fmtNum(result?.ids.length ?? 0)}</b>
@@ -1664,6 +1829,7 @@ export function App() {
           onBookmark={() => void toggleBookmark(selectedRow)}
           onBlock={() => void blockArtist(selectedRow)}
           onGroup={isBookmarkView && bookmarkMirror ? () => setGroupPickerPid(selectedRow.id) : undefined}
+          onArtistGroup={isFollowView && followingMirror ? () => setArtistPickerUid(selectedRow.userId) : undefined}
           unenriched={selectedRow ? !!result?.unenrichedIds?.includes(selectedRow.id) : false}
         />
       ) : null}
@@ -1744,6 +1910,179 @@ export function App() {
             <div style="color:var(--muted);font-size:12px;min-height:18px">{oauthMsg}</div>
             <div style="color:var(--dim);font-size:11.5px">
               当前状态：{auth.authorized ? `已授权（…${auth.tokenHint}，${auth.source === 'manual' ? '手动' : 'OAuth'}）` : '未授权'}
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {showFollowManage ? (
+        <div class="mask" onClick={(e) => e.target === e.currentTarget && setShowFollowManage(false)}>
+          <div class="modal" style="width:min(640px,94vw)">
+            <h3>关注画师与分组</h3>
+            <div class="seg mute-tabs" role="group" aria-label="关注管理标签页">
+              <button class={followManageTab === 'artists' ? 'on' : ''} onClick={() => setFollowManageTab('artists')}>
+                已关注画师（{followArtists.length}）
+              </button>
+              <button class={followManageTab === 'groups' ? 'on' : ''} onClick={() => setFollowManageTab('groups')}>
+                画师分组（{artistGroups.length}）
+              </button>
+            </div>
+            {followManageTab === 'artists' ? (
+              <>
+                <div class="row">
+                  <input
+                    class="input grow"
+                    placeholder="搜索画师名 / account / ID"
+                    value={followSearch}
+                    onInput={(e) => setFollowSearch((e.target as HTMLInputElement).value)}
+                  />
+                  <select
+                    class="select"
+                    style="width:auto"
+                    value={followFilter}
+                    onChange={(e) =>
+                      setFollowFilter((e.target as HTMLSelectElement).value as typeof followFilter)
+                    }
+                  >
+                    <option value="all">全部</option>
+                    <option value="public">公开关注</option>
+                    <option value="private">私密关注</option>
+                    <option value="ungrouped">未分组</option>
+                    <option value="unfollowed">已取关</option>
+                  </select>
+                </div>
+                <div class="row" style="flex-wrap:wrap">
+                  <button class="btn sm" onClick={() => void syncFollowFeed('top')} disabled={taskRunning}>
+                    仅同步关注列表
+                  </button>
+                  <span class="bookmark-meta">
+                    列表同步只更新关注关系（约 30 位/页）；取关画师仅软标记，分组归属保留，重新关注会自动恢复。
+                  </span>
+                </div>
+                <div class="mute-list">
+                  {followArtistsFiltered.length === 0 ? (
+                    <div class="mute-empty">没有匹配的画师</div>
+                  ) : (
+                    followArtistsFiltered.map((a) => {
+                      const groups = artistGroups.filter((g) => g.userIds.includes(a.userId));
+                      const muted = muteRules.users.some((u) => u.userId === a.userId);
+                      return (
+                        <div class="mute-item" key={a.userId}>
+                          {a.avatarUrl ? (
+                            <img
+                              src={a.avatarUrl}
+                              alt=""
+                              style="width:28px;height:28px;border-radius:50%;object-fit:cover;flex:0 0 auto"
+                              loading="lazy"
+                            />
+                          ) : null}
+                          <div class="preset-main">
+                            <div class="history-q" title={a.account ?? ''}>
+                              {a.userName || `画师 ${a.userId}`}{' '}
+                              <span class="mute-id">ID {a.userId}</span>
+                            </div>
+                            <div class="preset-meta">
+                              <span class="badge">{a.restrict === 'private' ? '私密关注' : '公开关注'}</span>{' '}
+                              {a.unfollowedAt ? <span class="badge">已取关</span> : null}{' '}
+                              {muted ? <span class="badge">已全局拉黑</span> : null}{' '}
+                              {groups.map((g) => (
+                                <span class="badge" key={g.id}>
+                                  {g.name}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                          <div class="preset-actions">
+                            <button class="btn sm" onClick={() => setArtistPickerUid(a.userId)}>
+                              分组
+                            </button>
+                            <button class="btn sm ghost" onClick={() => openArtistCollection(a.userId, a.userName)}>
+                              全作建库
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </>
+            ) : (
+              <>
+                <div class="row">
+                  <input
+                    class="input grow"
+                    placeholder="新画师分组名称，例如：背景大神"
+                    value={newArtistGroupName}
+                    onInput={(e) => setNewArtistGroupName((e.target as HTMLInputElement).value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void addArtistGroup();
+                    }}
+                  />
+                  <button class="btn primary" onClick={() => void addArtistGroup()}>创建分组</button>
+                </div>
+                <div class="preset-list">
+                  {artistGroups.length === 0 ? (
+                    <div class="mute-empty">还没有画师分组，先创建一个吧。</div>
+                  ) : (
+                    artistGroups.map((g) => (
+                      <div class="preset-item" key={g.id}>
+                        <div class="preset-main">
+                          <b>{g.name}</b>
+                          <div class="preset-meta">{g.userIds.length} 位画师</div>
+                        </div>
+                        <div class="preset-actions">
+                          <button
+                            class="btn sm"
+                            onClick={() => {
+                              setShowFollowManage(false);
+                              changeArtistGroup('group', g.id);
+                            }}
+                          >
+                            查看
+                          </button>
+                          <button class="btn sm ghost" onClick={() => void renameArtistGroupDialog(g)}>重命名</button>
+                          <button class="btn sm ghost" onClick={() => void removeArtistGroup(g.id)}>删除</button>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </>
+            )}
+            <div class="row">
+              <button class="btn ghost" onClick={() => setShowFollowManage(false)}>关闭</button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {artistPickerUid != null ? (
+        <div class="mask" onClick={(e) => e.target === e.currentTarget && setArtistPickerUid(null)}>
+          <div class="modal" style="width:min(420px,92vw)">
+            <h3>画师分组</h3>
+            <p>画师 ID {artistPickerUid} · 勾选或取消勾选立即生效，可同时加入多个画师分组；同一画师的全部作品都会归入。</p>
+            {artistGroups.length === 0 ? (
+              <div class="mute-empty">还没有画师分组，请先在「管理画师与分组」里创建。</div>
+            ) : (
+              <div class="mute-list">
+                {artistGroups.map((g) => {
+                  const has = g.userIds.includes(artistPickerUid);
+                  return (
+                    <div class="mute-item" key={g.id}>
+                      <span
+                        class={`switch ${has ? 'on' : ''}`}
+                        onClick={() => void toggleArtistInGroup(g, artistPickerUid)}
+                        title={has ? '点击移出该分组' : '点击加入该分组'}
+                      />
+                      <span class="mute-pattern">{g.name}</span>
+                      <span class="mute-id">{g.userIds.length}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            <div class="row">
+              <button class="btn ghost" onClick={() => setArtistPickerUid(null)}>关闭</button>
             </div>
           </div>
         </div>
@@ -2040,6 +2379,240 @@ export function App() {
       {toast ? <div class={`toast ${toast.level === 'error' ? 'err' : toast.level === 'warn' ? 'warn' : ''}`}>{toast.message}</div> : null}
     </div>
   );
+
+  async function loadFollowMetaFor(key: string): Promise<void> {
+    if (!key.startsWith('follow_feed:')) {
+      followingMirrorRef.current = null;
+      setFollowingMirrorState(null);
+      artistGroupsRef.current = [];
+      setArtistGroupsState([]);
+      return;
+    }
+    const uid = Number(key.slice('follow_feed:'.length));
+    if (!Number.isFinite(uid) || uid <= 0) return;
+    const m = await getFollowingMirror(uid);
+    followingMirrorRef.current = m;
+    setFollowingMirrorState(m);
+    const groups = await loadArtistGroups(uid);
+    artistGroupsRef.current = groups;
+    setArtistGroupsState(groups);
+  }
+
+  async function applyFollowScope(): Promise<void> {
+    const w = workerRef.current;
+    if (!w) return;
+    const key = activeKeyRef.current;
+    const m = followingMirrorRef.current;
+    if (!key || !key.startsWith('follow_feed:') || !m) {
+      await w.setFollowScope(null);
+      return;
+    }
+    const artists = m.artists;
+    const groups = artistGroupsRef.current;
+    const vis = followVisRef.current;
+    let allowed: Set<number> | null = null;
+    if (vis === 'public') allowed = new Set(artists.filter((a) => a.restrict === 'public').map((a) => a.userId));
+    else if (vis === 'private') allowed = new Set(artists.filter((a) => a.restrict === 'private').map((a) => a.userId));
+    const mode = artistGroupModeRef.current;
+    if (mode === 'group') {
+      const g = groups.find((x) => x.id === artistGroupIdRef.current);
+      const gset = new Set(g?.userIds ?? []);
+      if (allowed) {
+        const inter = new Set<number>();
+        for (const id of allowed) if (gset.has(id)) inter.add(id);
+        allowed = inter;
+      } else {
+        allowed = gset;
+      }
+    }
+    const excluded = new Set<number>();
+    if (!showUnfollowedRef.current) {
+      for (const a of artists) if (a.unfollowedAt) excluded.add(a.userId);
+    }
+    if (mode === 'ungrouped') {
+      for (const id of allGroupedArtistIds(groups)) excluded.add(id);
+    }
+    const scope: FollowFeedScope = {
+      allowedUserIds: allowed ? [...allowed] : null,
+      excludedUserIds: excluded.size ? [...excluded] : null,
+    };
+    await w.setFollowScope(scope);
+  }
+
+  async function refreshFollowView(): Promise<void> {
+    await loadFollowMetaFor(activeKeyRef.current ?? '');
+    await applyFollowScope();
+    await runQuery(filterRef.current);
+  }
+
+  function changeFollowVis(v: 'all' | 'public' | 'private'): void {
+    followVisRef.current = v;
+    setFollowVisState(v);
+    void (async () => {
+      await applyFollowScope();
+      await runQuery(filterRef.current);
+    })();
+  }
+
+  function changeArtistGroup(mode: 'all' | 'ungrouped' | 'group', gid: string | null = null): void {
+    artistGroupModeRef.current = mode;
+    artistGroupIdRef.current = gid;
+    setArtistGroupModeState(mode);
+    setArtistGroupIdState(gid);
+    void (async () => {
+      await applyFollowScope();
+      await runQuery(filterRef.current);
+    })();
+  }
+
+  function toggleShowUnfollowed(): void {
+    showUnfollowedRef.current = !showUnfollowedRef.current;
+    setShowUnfollowedState(showUnfollowedRef.current);
+    void (async () => {
+      await applyFollowScope();
+      await runQuery(filterRef.current);
+    })();
+  }
+
+  async function openFollowFeed(): Promise<void> {
+    let uid = auth.userId;
+    let uname = auth.userName;
+    if (!uid && auth.authorized) {
+      const res = await send<AuthState>({ type: 'hr:get-auth' });
+      if (res.ok && res.data) {
+        setAuth(res.data);
+        uid = res.data.userId;
+        uname = res.data.userName;
+      }
+    }
+    if (!uid) {
+      const existing = collections.find((c) => c.kind === 'follow_feed');
+      if (existing) {
+        setActiveRef({ kind: 'follow_feed', id: existing.id, label: existing.label });
+        await loadCollection(existing.key);
+        return;
+      }
+      const mirrors = await loadFollowingMirrors();
+      const latest = Object.values(mirrors.byUser)
+        .filter((m) => m.lastSyncedAt > 0 || m.userName || (m.feedState?.lastSyncedAt ?? 0) > 0)
+        .sort(
+          (a, b) =>
+            Math.max(b.lastSyncedAt, b.feedState?.lastSyncedAt ?? 0) -
+            Math.max(a.lastSyncedAt, a.feedState?.lastSyncedAt ?? 0),
+        )[0];
+      if (latest) {
+        const key = followFeedCollectionKey(latest.userId);
+        const label = latest.userName ? `关注新作 (${latest.userName})` : '关注新作';
+        const cols = await getCollections();
+        if (!cols.some((c) => c.key === key)) {
+          await putCollection({ key, kind: 'follow_feed', id: String(latest.userId), label, count: 0, engines: ['app'], updatedAt: Date.now() });
+          await refreshCollections();
+        }
+        setActiveRef({ kind: 'follow_feed', id: String(latest.userId), label });
+        await loadCollection(key);
+        return;
+      }
+      showToast('warn', '请先授权引擎 B，再打开并同步关注新作');
+      setShowAuth(true);
+      return;
+    }
+    const key = followFeedCollectionKey(uid);
+    await ensureFollowingMirror(Number(uid), uname);
+    const cols = await getCollections();
+    const label = uname ? `关注新作 (${uname})` : '关注新作';
+    if (!cols.some((c) => c.key === key)) {
+      await putCollection({ key, kind: 'follow_feed', id: String(uid), label, count: 0, engines: ['app'], updatedAt: Date.now() });
+      await refreshCollections();
+    }
+    setActiveRef({ kind: 'follow_feed', id: String(uid), label });
+    await loadCollection(key);
+  }
+
+  async function syncFollowFeed(action: SyncAction): Promise<void> {
+    if (!auth.authorized) {
+      setShowAuth(true);
+      return;
+    }
+    if (!activeRef || activeRef.kind !== 'follow_feed') return;
+    await startTask(activeRef, 'app', action);
+    await refreshFollowView();
+  }
+
+  async function toggleIncludePrivateFollow(): Promise<void> {
+    const m = followingMirrorRef.current;
+    if (!m) return;
+    const next = { ...m, includePrivate: !m.includePrivate };
+    await saveFollowingMirror(next);
+    followingMirrorRef.current = next;
+    setFollowingMirrorState(next);
+    if (!next.includePrivate && followVisRef.current === 'private') {
+      changeFollowVis('all');
+    } else {
+      await applyFollowScope();
+      await runQuery(filterRef.current);
+    }
+  }
+
+  async function addArtistGroup(): Promise<void> {
+    const m = followingMirrorRef.current;
+    if (!m) return;
+    const name = newArtistGroupName.trim();
+    if (!name) {
+      showToast('warn', '请输入画师分组名称');
+      return;
+    }
+    try {
+      const groups = await createArtistGroup(m.userId, name);
+      artistGroupsRef.current = groups;
+      setArtistGroupsState(groups);
+      setNewArtistGroupName('');
+      showToast('info', `已创建画师分组「${name}」`);
+    } catch (err) {
+      showToast('error', `创建画师分组失败：${(err as Error).message}`);
+    }
+  }
+
+  async function removeArtistGroup(id: string): Promise<void> {
+    const m = followingMirrorRef.current;
+    if (!m) return;
+    const groups = await deleteArtistGroup(m.userId, id);
+    artistGroupsRef.current = groups;
+    setArtistGroupsState(groups);
+    if (artistGroupIdRef.current === id) changeArtistGroup('all', null);
+    else void (async () => { await applyFollowScope(); await runQuery(filterRef.current); })();
+  }
+
+  async function renameArtistGroupDialog(g: ArtistGroup): Promise<void> {
+    const m = followingMirrorRef.current;
+    if (!m) return;
+    const name = window.prompt('画师分组名称', g.name)?.trim();
+    if (!name || name === g.name) return;
+    const groups = await renameArtistGroup(m.userId, g.id, name);
+    artistGroupsRef.current = groups;
+    setArtistGroupsState(groups);
+  }
+
+  async function assignArtistsToGroup(groupId: string, userIds: number[], add: boolean): Promise<void> {
+    const m = followingMirrorRef.current;
+    if (!m) return;
+    const groups = await setArtistGroupMembership(m.userId, groupId, userIds, add);
+    artistGroupsRef.current = groups;
+    setArtistGroupsState(groups);
+    await applyFollowScope();
+    await runQuery(filterRef.current);
+  }
+
+  async function toggleArtistInGroup(g: ArtistGroup, uid: number): Promise<void> {
+    await assignArtistsToGroup(g.id, [uid], !g.userIds.includes(uid));
+  }
+
+  function openArtistCollection(uid: number, name: string): void {
+    setShowFollowManage(false);
+    setAddKind('artist');
+    setAddValue(String(uid));
+    setShowAdd(true);
+    showToast('info', `已预填画师 ID ${uid}${name ? `（${name}）` : ''}，确认引擎后点开始建库`);
+  }
 
   async function loadBookmarkMetaFor(key: string): Promise<void> {
     if (!key.startsWith('bookmarks:')) {
@@ -2830,9 +3403,10 @@ function DetailModal(props: {
   onBookmark: () => void;
   onBlock: () => void;
   onGroup?: () => void;
+  onArtistGroup?: () => void;
   unenriched?: boolean;
 }) {
-  const { row, folded, onClose, onBookmark, onBlock, onGroup, unenriched } = props;
+  const { row, folded, onClose, onBookmark, onBlock, onGroup, onArtistGroup, unenriched } = props;
   const src = upgradeThumb(row.thumbUrl);
   return (
     <div class="mask" onClick={(e) => e.target === e.currentTarget && onClose()}>
@@ -2868,6 +3442,11 @@ function DetailModal(props: {
             {onGroup ? (
               <button class="btn" onClick={onGroup}>
                 📁 分组
+              </button>
+            ) : null}
+            {onArtistGroup ? (
+              <button class="btn" onClick={onArtistGroup}>
+                👥 画师分组
               </button>
             ) : null}
             <button class="btn danger" onClick={onBlock}>

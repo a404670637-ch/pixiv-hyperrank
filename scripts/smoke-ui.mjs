@@ -181,6 +181,13 @@ const seedScript = `(async () => {
   sp.put({ key:'bookmarks:777|meta', collectionKey:'bookmarks:777', part:'meta', count:N, engines:['app'], updatedAt:nowMs });
   tx.objectStore('wal').add({ collectionKey:'bookmarks:777', data:wal, count:WALN, createdAt:nowMs });
   tx.objectStore('collections').put({ key:'bookmarks:777', kind:'bookmarks', id:'777', label:'我的收藏夹 (测试)', count:N+WALN, engines:['app'], updatedAt:nowMs - 5000 });
+  // 关注新作集合（同样复用作品数据，验证画师 scope/画师分组）
+  sp.put({ key:'follow_feed:777|hot', collectionKey:'follow_feed:777', part:'hot', data:snap, updatedAt:nowMs });
+  sp.put({ key:'follow_feed:777|dict', collectionKey:'follow_feed:777', part:'dict', data:dict, updatedAt:nowMs });
+  sp.put({ key:'follow_feed:777|index', collectionKey:'follow_feed:777', part:'index', data:idx, updatedAt:nowMs });
+  sp.put({ key:'follow_feed:777|meta', collectionKey:'follow_feed:777', part:'meta', count:N, engines:['app'], updatedAt:nowMs });
+  tx.objectStore('wal').add({ collectionKey:'follow_feed:777', data:wal, count:WALN, createdAt:nowMs });
+  tx.objectStore('collections').put({ key:'follow_feed:777', kind:'follow_feed', id:'777', label:'关注新作 (测试)', count:N+WALN, engines:['app'], updatedAt:nowMs - 6000 });
   tx.objectStore('tasks').put({ key:'tag:demo', kind:'tag', id:'demo', label:'Demo', engine:'app', status:'paused', stage:'listing',
     cursorDate:'2018-01-01', offset:0, scanned:0, stored:N+WALN, lastTopPid:0, startedAt:nowMs, updatedAt:nowMs,
     message:'已达集合上限 300,000 条（库内 550）', pauseReason:'limit_reached' });
@@ -225,6 +232,30 @@ const seedScript = `(async () => {
     key: 'bookmarkGroups',
     value: { version: 1, byUser: { '777': [
       { id: 'g1', name: '背景', pids: [900000, 900001, 900002], createdAt: nowMs, updatedAt: nowMs },
+    ] } },
+    updatedAt: nowMs,
+  });
+  bmtx.objectStore('meta').put({
+    key: 'followingMirrors',
+    value: { version: 1, byUser: { '777': {
+      userId: 777, userName: '测试', includePrivate: true, lastSyncedAt: nowMs,
+      artists: [
+        { userId: 2, userName: '画师2', restrict: 'public', orderIndex: 0, firstSeenAt: nowMs },
+        { userId: 4, userName: '画师4', restrict: 'public', orderIndex: 1, firstSeenAt: nowMs },
+        { userId: 6, userName: '画师6', restrict: 'public', orderIndex: 2, firstSeenAt: nowMs },
+        { userId: 8, userName: '画师8', restrict: 'public', orderIndex: 3, firstSeenAt: nowMs },
+        { userId: 10, userName: '画师10', restrict: 'private', orderIndex: 4, firstSeenAt: nowMs },
+        { userId: 12, userName: '画师12', restrict: 'private', orderIndex: 5, firstSeenAt: nowMs },
+        { userId: 14, userName: '画师14', restrict: 'public', orderIndex: 6, firstSeenAt: nowMs, unfollowedAt: nowMs },
+      ],
+      feedState: { verifiedHeadTs: Math.floor(nowMs / 1000) - 3600, headAnchorPids: [900000], lastSyncedAt: nowMs, lastFullRefreshAt: 0, pendingOffset: null, pendingHeadTs: null, pendingHeadPids: [] },
+    } } },
+    updatedAt: nowMs,
+  });
+  bmtx.objectStore('meta').put({
+    key: 'artistGroups',
+    value: { version: 1, byUser: { '777': [
+      { id: 'ag1', name: '画师组', userIds: [2, 10, 14], createdAt: nowMs, updatedAt: nowMs },
     ] } },
     updatedAt: nowMs,
   });
@@ -497,6 +528,83 @@ try {
   console.log('[feat3]', feat3.result.value);
   const feat3Parsed = JSON.parse(feat3.result.value);
 
+  // ------------------------------------------------------------------ 功能 4：关注画师 + 关注新作 scope/画师分组
+  const feat4 = await page.send('Runtime.evaluate', {
+    expression: `(async () => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const hit = () => { const el = document.querySelector('.statsbar .stat.accent b'); return el ? Number(el.textContent.replace(/[^0-9]/g, '')) : -1; };
+      const res = {};
+      const coll = [...document.querySelectorAll('.coll')].find((x) => x.textContent.includes('关注新作'));
+      res.collFound = !!coll;
+      coll?.click();
+      await sleep(1300);
+      res.bar = !!document.querySelector('.bookmark-bar');
+      res.barText = document.querySelector('.bookmark-bar')?.innerText.slice(0, 220) ?? '';
+      res.groupsVisible = !!document.querySelector('.bookmark-groups');
+      res.hitsAll = hit();
+      const vis = (t) => [...document.querySelectorAll('.bookmark-bar .seg button')].find((b) => b.textContent.trim() === t);
+      const grp = (t) => [...document.querySelectorAll('.bookmark-groups .seg button')].find((b) => b.textContent.includes(t));
+      vis('公开关注')?.click(); await sleep(700); res.hitsPublic = hit();
+      vis('私密关注')?.click(); await sleep(700); res.hitsPrivate = hit();
+      vis('全部')?.click(); await sleep(500);
+      grp('画师组')?.click(); await sleep(700); res.hitsGroup = hit();
+      vis('公开关注')?.click(); await sleep(700); res.hitsGroupPublic = hit();
+      vis('私密关注')?.click(); await sleep(700); res.hitsGroupPrivate = hit();
+      vis('全部')?.click(); await sleep(500);
+      grp('未分组')?.click(); await sleep(700); res.hitsUngrouped = hit();
+      grp('全部画师')?.click(); await sleep(500);
+      const unfField = [...document.querySelectorAll('.bookmark-bar .field')].find((f) => f.textContent.includes('显示已取关'));
+      unfField?.querySelector('.switch')?.click(); await sleep(700); res.hitsWithUnfollowed = hit();
+      unfField?.querySelector('.switch')?.click(); await sleep(700); res.hitsBack = hit();
+      // 管理画师与分组
+      [...document.querySelectorAll('button')].find((b) => b.textContent.includes('管理画师与分组'))?.click();
+      await sleep(450);
+      let fm = [...document.querySelectorAll('.modal')].find((m) => m.querySelector('h3')?.textContent === '关注画师与分组');
+      res.manageModal = !!fm;
+      res.manageText = fm ? fm.innerText.slice(0, 260) : '';
+      const searchInput = fm ? [...fm.querySelectorAll('input.input')].find((i) => i.placeholder && i.placeholder.includes('搜索画师')) : null;
+      if (searchInput) { searchInput.value = '画师10'; searchInput.dispatchEvent(new Event('input', { bubbles: true })); }
+      await sleep(300);
+      fm = [...document.querySelectorAll('.modal')].find((m) => m.querySelector('h3')?.textContent === '关注画师与分组');
+      res.filteredRows = fm ? fm.querySelectorAll('.mute-item').length : -1;
+      if (searchInput) { searchInput.value = ''; searchInput.dispatchEvent(new Event('input', { bubbles: true })); }
+      await sleep(250);
+      fm = [...document.querySelectorAll('.modal')].find((m) => m.querySelector('h3')?.textContent === '关注画师与分组');
+      fm ? [...fm.querySelectorAll('.seg.mute-tabs button')].find((b) => b.textContent.includes('画师分组'))?.click() : null;
+      await sleep(300);
+      fm = [...document.querySelectorAll('.modal')].find((m) => m.querySelector('h3')?.textContent === '关注画师与分组');
+      res.groupsTab = fm ? fm.innerText.includes('画师组') : false;
+      const gi = fm ? [...fm.querySelectorAll('input.input')].find((i) => i.placeholder && i.placeholder.includes('新画师分组名称')) : null;
+      if (gi) { gi.value = '新画师组'; gi.dispatchEvent(new Event('input', { bubbles: true })); }
+      await sleep(150);
+      fm ? [...fm.querySelectorAll('button')].find((b) => b.textContent.trim() === '创建分组')?.click() : null;
+      await sleep(500);
+      fm = [...document.querySelectorAll('.modal')].find((m) => m.querySelector('h3')?.textContent === '关注画师与分组');
+      res.groupCreated = fm ? fm.innerText.includes('新画师组') : false;
+      fm ? [...fm.querySelectorAll('button')].find((b) => b.textContent.trim() === '关闭')?.click() : null;
+      await sleep(300);
+      // 详情 → 画师分组 picker
+      document.querySelector('.card')?.click();
+      await sleep(500);
+      const detail = document.querySelector('.detail');
+      const abtn = detail ? [...detail.querySelectorAll('button')].find((b) => b.textContent.includes('画师分组')) : null;
+      res.artistBtn = !!abtn;
+      abtn?.click(); await sleep(400);
+      const picker = [...document.querySelectorAll('.modal')].find((m) => m.querySelector('h3')?.textContent === '画师分组');
+      res.picker = !!picker;
+      picker ? [...picker.querySelectorAll('button')].find((b) => b.textContent.trim() === '关闭')?.click() : null;
+      await sleep(250);
+      document.querySelector('.detail .actions .ghost')?.click();
+      await sleep(250);
+      res.finalHits = hit();
+      return JSON.stringify(res);
+    })()`,
+    awaitPromise: true,
+    returnByValue: true,
+  });
+  console.log('[feat4]', feat4.result.value);
+  const feat4Parsed = JSON.parse(feat4.result.value);
+
   const stats = await page.send('Runtime.evaluate', {
     expression: `JSON.stringify({ cards: document.querySelectorAll('.card').length, img: document.querySelectorAll('.card img').length })`,
     returnByValue: true,
@@ -573,6 +681,25 @@ try {
     feat3Parsed.batchbar &&
     String(feat3Parsed.batchText).includes('已选 1') &&
     feat3Parsed.batchGone &&
+    feat4Parsed.collFound &&
+    feat4Parsed.bar &&
+    feat4Parsed.groupsVisible &&
+    feat4Parsed.hitsAll === 248 &&
+    feat4Parsed.hitsPublic === 112 &&
+    feat4Parsed.hitsPrivate === 55 &&
+    feat4Parsed.hitsGroup === 56 &&
+    feat4Parsed.hitsGroupPublic === 28 &&
+    feat4Parsed.hitsGroupPrivate === 28 &&
+    feat4Parsed.hitsUngrouped === 192 &&
+    feat4Parsed.hitsWithUnfollowed === 275 &&
+    feat4Parsed.hitsBack === 248 &&
+    feat4Parsed.manageModal &&
+    feat4Parsed.filteredRows === 1 &&
+    feat4Parsed.groupsTab &&
+    feat4Parsed.groupCreated &&
+    feat4Parsed.artistBtn &&
+    feat4Parsed.picker &&
+    feat4Parsed.finalHits === 248 &&
     errs.length === 0;
   console.log('[wal-visible]', walVisible, '| [history]', parsed.hasHistory, parsed.historyCards, '| [mute]', parsed.hasMute, parsed.mutedHits);
   console.log(ok ? '\nUI 冒烟通过' : '\nUI 冒烟失败');

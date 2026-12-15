@@ -27,6 +27,10 @@ export interface QueryFilter {
   scopeAllowedBits?: Uint32Array;
   /** 收藏夹视图 scope：跳过置 1 的行（removed/private/已分组等） */
   scopeExcludedBits?: Uint32Array;
+  /** 关注新作视图：只放行这些画师（userId）；Set 存在但为空 → 0 条 */
+  followAllowedUserIds?: Set<number> | null;
+  /** 关注新作视图：排除这些画师（已取关/已分组等） */
+  followExcludedUserIds?: Set<number> | null;
   sortMode: SortMode;
   maxPerArtist?: number;
   bayesianPriorC?: number;
@@ -492,11 +496,13 @@ export class ColumnarEngine {
     const globalExclude = filter.globalExcludeBits && filter.globalExcludeBits.length > 0 ? filter.globalExcludeBits : null;
     const scopeAllowed = filter.scopeAllowedBits && filter.scopeAllowedBits.length > 0 ? filter.scopeAllowedBits : null;
     const scopeExcluded = filter.scopeExcludedBits && filter.scopeExcludedBits.length > 0 ? filter.scopeExcludedBits : null;
+    const followAllowed = filter.followAllowedUserIds ?? null;
+    const followExcluded = filter.followExcludedUserIds ?? null;
 
     // 4. 紧凑循环过滤（无对象分配）；无 scope 时走无额外分支的快路径
     let matchCount = 0;
     let matchedUnenriched = 0;
-    if (!scopeAllowed && !scopeExcluded) {
+    if (!scopeAllowed && !scopeExcluded && !followAllowed && !followExcluded) {
       for (let r = 0; r < n; r++) {
         if (hasInclude && (this.includeBits[r >>> 5] & (1 << (r & 31))) === 0) continue;
         if (hasExclude && (this.excludeBits[r >>> 5] & (1 << (r & 31))) !== 0) continue;
@@ -533,6 +539,8 @@ export class ColumnarEngine {
         const bit = 1 << (r & 31);
         if (scopeAllowed && (word >= scopeAllowed.length || (scopeAllowed[word] & bit) === 0)) continue;
         if (scopeExcluded && word < scopeExcluded.length && (scopeExcluded[word] & bit) !== 0) continue;
+        if (followAllowed && !followAllowed.has(this.userIds[r])) continue;
+        if (followExcluded && followExcluded.has(this.userIds[r])) continue;
         if (hasInclude && (this.includeBits[word] & bit) === 0) continue;
         if (hasExclude && (this.excludeBits[word] & bit) !== 0) continue;
         if (globalExclude && word < globalExclude.length && (globalExclude[word] & bit) !== 0) continue;

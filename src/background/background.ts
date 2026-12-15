@@ -16,6 +16,7 @@ import { getValidTokens, PixivAppClient, exchangeAuthCode, refreshAccessToken, A
 import { beginOAuth, looksLikeCallback, takeVerifier } from '../auth/oauth';
 import { clearTokens, loadTokens, saveTokens, tokenHint } from '../auth/secure-store';
 import { ensureBookmarkMirror, markBookmarkReadded, markBookmarkRemoved } from '../storage/bookmark-mirror';
+import { ensureFollowingMirror } from '../storage/following';
 import { extractAuthCode } from '../util/b64';
 
 const OFFSCREEN_URL = 'offscreen.html';
@@ -385,11 +386,14 @@ async function startTask(
   opts: StartOptions = {},
 ): Promise<TaskCheckpoint> {
   let engine = engineInput;
-  if (collection.kind === 'bookmarks') {
+  if (collection.kind === 'bookmarks' || collection.kind === 'follow_feed') {
     const tokens = await getValidTokens();
     if (!tokens.userId) throw new AuthRequiredError('无法获取 Pixiv 账号 ID，请重新授权引擎 B');
-    if (String(collection.id) !== String(tokens.userId)) throw new Error('收藏夹仅支持当前已授权账号');
-    await ensureBookmarkMirror(Number(tokens.userId), tokens.userName);
+    if (String(collection.id) !== String(tokens.userId)) {
+      throw new Error(collection.kind === 'bookmarks' ? '收藏夹仅支持当前已授权账号' : '关注新作仅支持当前已授权账号');
+    }
+    if (collection.kind === 'bookmarks') await ensureBookmarkMirror(Number(tokens.userId), tokens.userName);
+    else await ensureFollowingMirror(Number(tokens.userId), tokens.userName);
     engine = 'app';
   }
   const key = collectionKeyOf(collection);
@@ -482,7 +486,7 @@ async function startTask(
       engine,
       searchTarget,
       mode: nextMode,
-      ...(collection.kind === 'bookmarks' ? { syncAction: action } : {}),
+      ...(collection.kind === 'bookmarks' || collection.kind === 'follow_feed' ? { syncAction: action } : {}),
       ...seedFields,
       incremental: false,
       status: 'queued',

@@ -171,6 +171,21 @@ export interface AppSearchResponse {
   next_url: string | null;
 }
 
+export interface FollowingUserPreview {
+  user: {
+    id: number;
+    name: string;
+    account?: string;
+    profile_image_urls?: { medium?: string; px_170x170?: string };
+  };
+  illusts?: unknown[];
+}
+
+export interface FollowingResponse {
+  user_previews: FollowingUserPreview[];
+  next_url: string | null;
+}
+
 export class PixivAppClient {
   private tokens: StoredTokens;
 
@@ -267,6 +282,36 @@ export class PixivAppClient {
       {},
       params.signal,
     );
+  }
+
+  /** 当前账号的关注画师列表（offset 翻页，每页约 30；接口不返回 followedAt，按最近关注倒序） */
+  public followingList(params: {
+    userId: string | number;
+    restrict: 'public' | 'private';
+    offset?: number;
+    signal?: AbortSignal;
+  }): Promise<FollowingResponse> {
+    const q = new URLSearchParams({
+      user_id: String(params.userId),
+      restrict: params.restrict,
+      filter: 'for_android',
+      offset: String(params.offset ?? 0),
+    });
+    return this.call<FollowingResponse>(`https://app-api.pixiv.net/v1/user/following?${q.toString()}`, {}, params.signal);
+  }
+
+  /** 关注画师新作流（单流：restrict=all 或 public；按投稿时间倒序） */
+  public followIllusts(params: {
+    restrict?: 'all' | 'public' | 'private';
+    offset?: number;
+    signal?: AbortSignal;
+  } = {}): Promise<AppSearchResponse> {
+    const q = new URLSearchParams({
+      restrict: params.restrict ?? 'all',
+      filter: 'for_android',
+      offset: String(params.offset ?? 0),
+    });
+    return this.call<AppSearchResponse>(`https://app-api.pixiv.net/v2/illust/follow?${q.toString()}`, {}, params.signal);
   }
 
   public illustDetail(id: number): Promise<{ illust: AppIllust }> {

@@ -58,7 +58,7 @@ export function mergeSearchHistory(
   ref: CollectionRef,
   now = Date.now(),
 ): SearchHistoryItem[] {
-  if (ref.kind === 'bookmarks') return items;
+  if (ref.kind !== 'tag' && ref.kind !== 'artist') return items;
   const key = collectionKeyOf(ref);
   const existing = items.find((x) => x.key === key);
   const item: SearchHistoryItem = {
@@ -77,7 +77,7 @@ export function mergeSearchHistory(
 /** 正式提交建库时调用：同 key 置顶并 useCount+1。 */
 export async function recordSearch(ref: CollectionRef): Promise<SearchHistoryItem[]> {
   const items = await loadSearchHistory();
-  if (ref.kind === 'bookmarks') return items;
+  if (ref.kind !== 'tag' && ref.kind !== 'artist') return items;
   return write(mergeSearchHistory(items, ref));
 }
 

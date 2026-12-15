@@ -8,6 +8,7 @@ import { AdaptiveRateLimiter } from '../net/rate-limiter';
 import { runWebEngine } from '../net/engines/web-engine';
 import { runAppEngine } from '../net/engines/app-engine';
 import { runBookmarkEngine } from '../net/engines/bookmark-engine';
+import { runFollowFeedEngine } from '../net/engines/follow-feed-engine';
 import { BudgetExhaustedError, TaskAbortError, type EngineContext } from '../net/engines/types';
 import { AiHeuristic } from '../net/normalize';
 import { AuthRequiredError } from '../net/pixiv-app';
@@ -179,9 +180,11 @@ export class TaskRunner {
       const result =
         task.kind === 'bookmarks'
           ? await runBookmarkEngine(ref, ctx)
-          : task.engine === 'app'
-            ? await runAppEngine(ref, ctx)
-            : await runWebEngine(ref, ctx);
+          : task.kind === 'follow_feed'
+            ? await runFollowFeedEngine(ref, ctx)
+            : task.engine === 'app'
+              ? await runAppEngine(ref, ctx)
+              : await runWebEngine(ref, ctx);
 
       engineFinished = true;
       if (result.limitReached) {

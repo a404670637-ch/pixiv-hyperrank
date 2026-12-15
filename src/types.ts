@@ -7,7 +7,7 @@ export type EngineKind = 'web' | 'app';
 export type EngineBMode = 'full' | 'essence';
 /** 引擎 B 的同步动作：smart=顶部追新+底部深挖，top=仅追新，backfill=仅深挖，full=从头重扫 */
 export type SyncAction = 'smart' | 'top' | 'backfill' | 'full';
-export type CollectionKind = 'tag' | 'artist' | 'bookmarks';
+export type CollectionKind = 'tag' | 'artist' | 'bookmarks' | 'follow_feed';
 
 /** 建库搜索的匹配范围（对齐 Pixiv 搜索框的三档） */
 export type SearchTarget = 'partial' | 'exact' | 'title_caption';
@@ -37,13 +37,19 @@ export function bookmarkCollectionKey(userId: string | number): string {
   return `bookmarks:${String(userId)}`;
 }
 
+/** 关注新作归档集合 key：follow_feed:<userId> */
+export function followFeedCollectionKey(userId: string | number): string {
+  return `follow_feed:${String(userId)}`;
+}
+
 export function parseCollectionKey(key: string): CollectionRef | null {
   const i = key.indexOf(':');
   if (i <= 0) return null;
   const kind = key.slice(0, i);
-  if (kind !== 'tag' && kind !== 'artist' && kind !== 'bookmarks') return null;
+  if (kind !== 'tag' && kind !== 'artist' && kind !== 'bookmarks' && kind !== 'follow_feed') return null;
   let id = key.slice(i + 1);
   if (kind === 'bookmarks') return { kind, id, label: '我的收藏夹' };
+  if (kind === 'follow_feed') return { kind, id, label: '关注新作' };
   let searchTarget: SearchTarget | undefined;
   if (kind === 'tag') {
     for (const t of ['exact', 'title_caption'] as const) {
@@ -113,6 +119,67 @@ export interface BookmarkScope {
   privatePids: number[];
   groupPids?: number[];
   allGroupedPids?: number[];
+}
+
+/** 关注画师镜像：单个画师的本地记录（API 不返回 followedAt，orderIndex 为最近一次同步的次序） */
+export interface FollowingArtistRecord {
+  userId: number;
+  userName: string;
+  account?: string;
+  avatarUrl?: string;
+  restrict: 'public' | 'private';
+  orderIndex: number;
+  firstSeenAt: number;
+  /** 软标记取关时间；存在表示已取关，重新关注时清除（分组归属保留） */
+  unfollowedAt?: number;
+}
+
+/** 关注新作归档的增量水位线（存在 FollowingMirrorState.feedState） */
+export interface FollowFeedState {
+  verifiedHeadTs: number | null;
+  headAnchorPids: number[];
+  lastSyncedAt: number;
+  lastFullRefreshAt: number;
+  /** 中断断点：下一批要拉的 offset；null 表示无进行中的拉取 */
+  pendingOffset: number | null;
+  pendingHeadTs: number | null;
+  pendingHeadPids: number[];
+}
+
+export interface FollowingMirrorState {
+  userId: number;
+  userName?: string;
+  includePrivate: boolean;
+  artists: FollowingArtistRecord[];
+  lastSyncedAt: number;
+  publicTruncated?: boolean;
+  privateTruncated?: boolean;
+  feedState?: FollowFeedState;
+}
+
+export interface FollowingMirrorsStore {
+  version: 1;
+  byUser: Record<string, FollowingMirrorState>;
+}
+
+/** 画师自定义分组（显式 userId 列表，天然多对多；按账号隔离） */
+export interface ArtistGroup {
+  id: string;
+  name: string;
+  userIds: number[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ArtistGroupsStore {
+  version: 1;
+  byUser: Record<string, ArtistGroup[]>;
+}
+
+/** 关注新作视图的本地 scope（Worker 只在查询期按热列 userIds 过滤） */
+export interface FollowFeedScope {
+  allowedUserIds: number[] | null;
+  excludedUserIds: number[] | null;
 }
 
 /** 本地观看历史：同一 PID 覆盖写入，viewedAt 取最近一次观看时间（UTC 毫秒）。 */

@@ -3,7 +3,7 @@
 
 import { ColumnarEngine } from './columnar-engine';
 import { TagIndex } from './tag-index';
-import { computeFlags, emptyMuteRules, type BookmarkScope, type GalleryFilter, type MuteRules, type WorkRecord } from '../types';
+import { computeFlags, emptyMuteRules, type BookmarkScope, type FollowFeedScope, type GalleryFilter, type MuteRules, type WorkRecord } from '../types';
 import { tagMatchesMuteRule, workMutedByTagRules } from './mute-match';
 import { decodeWalChunk } from './wal';
 
@@ -22,7 +22,8 @@ export type WorkerOp =
   | { id: number; op: 'fuzzyTags'; query: string; limit?: number }
   | { id: number; op: 'setBookmarkScope'; scope: BookmarkScope | null }
   | { id: number; op: 'hasPids'; ids: number[] }
-  | { id: number; op: 'allPids' };
+  | { id: number; op: 'allPids' }
+  | { id: number; op: 'setFollowScope'; scope: FollowFeedScope | null };
 
 export interface WorkerStats {
   count: number;
@@ -42,6 +43,8 @@ let mutedUserIds = new Set<number>();
 let mutedTagCount = 0;
 /** 收藏夹视图 scope（只在查询期从 PID 列表转成行位图，不改快照格式） */
 let bookmarkScope: BookmarkScope | null = null;
+/** 关注新作视图 scope（查询期按热列 userIds 过滤；空 allowed 必须得到 0 条） */
+let followScope: FollowFeedScope | null = null;
 
 function bookmarkScopeBits(): { allowed?: Uint32Array; excluded?: Uint32Array } {
   const s = bookmarkScope;
@@ -236,6 +239,10 @@ function handle(req: WorkerOp): { result: unknown; transfer?: Transferable[] } {
         for (const u of mutedUserIds) blockedUserIds.add(u);
       }
       const scopeBits = bookmarkScopeBits();
+      const followAllowed =
+        followScope && followScope.allowedUserIds !== null ? new Set(followScope.allowedUserIds) : null;
+      const followExcluded =
+        followScope && followScope.excludedUserIds !== null ? new Set(followScope.excludedUserIds) : null;
       const result = engine.query(
         {
           hideAI: f.hideAI,
@@ -257,6 +264,8 @@ function handle(req: WorkerOp): { result: unknown; transfer?: Transferable[] } {
           globalExcludeBits: muteRules.enabled && muteRules.tags.length > 0 ? mutedTagBits : undefined,
           scopeAllowedBits: scopeBits.allowed,
           scopeExcludedBits: scopeBits.excluded,
+          followAllowedUserIds: followAllowed,
+          followExcludedUserIds: followExcluded,
           sortMode: f.sortMode,
           maxPerArtist: f.maxPerArtist,
         },
@@ -355,6 +364,10 @@ function handle(req: WorkerOp): { result: unknown; transfer?: Transferable[] } {
     case 'setBookmarkScope': {
       bookmarkScope = req.scope;
       return { result: { set: !!bookmarkScope } };
+    }
+    case 'setFollowScope': {
+      followScope = req.scope;
+      return { result: { set: !!followScope } };
     }
     case 'hasPids': {
       return { result: req.ids.map((id) => engine.rowOf(id) !== undefined) };
