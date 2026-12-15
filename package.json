@@ -1,7 +1,7 @@
 {
   "name": "pixiv-hyperrank",
   "private": true,
-  "version": "1.11.0",
+  "version": "1.12.0",
   "description": "Pixiv HyperRank — 免会员双引擎 Pixiv 本地极速人气排序与十万级私人图库",
   "type": "module",
   "scripts": {

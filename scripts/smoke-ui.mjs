@@ -605,6 +605,111 @@ try {
   console.log('[feat4]', feat4.result.value);
   const feat4Parsed = JSON.parse(feat4.result.value);
 
+  // ------------------------------------------------------------------ 功能 5：JSON 备份导出/导入
+  const feat5 = await page.send('Runtime.evaluate', {
+    expression: `(async () => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const hit = () => { const el = document.querySelector('.statsbar .stat.accent b'); return el ? Number(el.textContent.replace(/[^0-9]/g, '')) : -1; };
+      const res = {};
+      [...document.querySelectorAll('button')].find((b) => b.textContent.includes('备份与迁移'))?.click();
+      await sleep(400);
+      let bm = [...document.querySelectorAll('.modal')].find((m) => m.querySelector('h3')?.textContent.includes('备份与迁移'));
+      res.modal = !!bm;
+      bm ? [...bm.querySelectorAll('button')].find((b) => b.textContent.includes('导出 JSON 备份'))?.click() : null;
+      await sleep(900);
+      bm = [...document.querySelectorAll('.modal')].find((m) => m.querySelector('h3')?.textContent.includes('备份与迁移'));
+      res.exportMsg = bm ? bm.innerText.includes('已导出备份') : false;
+      // 构造并导入一份备份
+      const now = Date.now();
+      const backup = {
+        magic: 'pixiv-hyperrank-backup', schemaVersion: 1, appVersion: 'test-1.12', exportedAt: now,
+        includedSections: ['searchHistory', 'muteRules', 'collections', 'filterPresets', 'bookmarks', 'following', 'viewHistory'],
+        accounts: [{ userId: 555, userName: '导入测试' }],
+        data: {
+          searchHistory: [{ key: 'tag:imported', kind: 'tag', rawQuery: 'imported', normalizedQuery: 'imported', searchTarget: 'partial', label: 'imported', lastUsedAt: now, useCount: 1 }],
+          muteRules: { version: 1, enabled: true, tags: [{ pattern: 'odd', mode: 'exact', addedAt: now }], users: [], keywords: [] },
+          collections: [{ key: 'tag:imported', kind: 'tag', label: 'imported' }],
+          filterPresets: [{ id: 'p_imported', name: '导入预设', filter: { sortMode: 'bookmarks', dateSpec: { kind: 'none' }, includeTags: [], excludeTags: [] }, createdAt: now, updatedAt: now }],
+          bookmarks: { prefsByUser: { '555': { userName: '导入测试', includePrivate: false } }, groupsByUser: { '555': [{ id: 'ig1', name: '导入收藏组', pids: [900000], createdAt: now, updatedAt: now }] } },
+          following: { prefsByUser: { '555': { userName: '导入测试', includePrivate: true } }, groupsByUser: { '555': [{ id: 'iag1', name: '导入画师组', userIds: [2], createdAt: now, updatedAt: now }] }, artistNameHints: { '2': '画师2' } },
+          viewHistory: { sources: ['tag:demo'], rows: [[900000, now, 2, 0]] },
+        },
+      };
+      const fileInput = bm ? bm.querySelector('input[type=file]') : null;
+      res.hasFileInput = !!fileInput;
+      if (fileInput) {
+        const f = new File([JSON.stringify(backup)], 'test-backup.json', { type: 'application/json' });
+        const dt = new DataTransfer();
+        dt.items.add(f);
+        fileInput.files = dt.files;
+        fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      await sleep(700);
+      bm = [...document.querySelectorAll('.modal')].find((m) => m.querySelector('h3')?.textContent.includes('备份与迁移'));
+      res.preview = !!bm && !!bm.querySelector('.backup-preview');
+      res.previewText = bm ? bm.querySelector('.backup-preview')?.innerText.slice(0, 200) ?? '' : '';
+      bm ? [...bm.querySelectorAll('button')].find((b) => b.textContent.trim() === '确认导入')?.click() : null;
+      await sleep(1600);
+      bm = [...document.querySelectorAll('.modal')].find((m) => m.querySelector('h3')?.textContent.includes('备份与迁移'));
+      res.importMsg = bm ? bm.innerText.includes('导入完成') : false;
+      res.importText = bm ? bm.innerText.slice(-260) : '';
+      res.mutatedHits = hit();
+      const closeB = bm ? [...bm.querySelectorAll('button')].find((b) => b.textContent.trim() === '关闭') : null;
+      closeB?.click();
+      await sleep(300);
+      res.skeleton = [...document.querySelectorAll('.coll .label')].some((x) => x.textContent === 'imported');
+      // 新建建库 → 搜索历史里出现 imported
+      [...document.querySelectorAll('button')].find((b) => b.textContent.includes('新建建库'))?.click();
+      await sleep(350);
+      const am = [...document.querySelectorAll('.modal')].find((m) => m.querySelector('h3')?.textContent === '新建建库');
+      res.historyImported = am ? am.innerText.includes('imported') : false;
+      am ? [...am.querySelectorAll('button')].find((b) => b.textContent.trim() === '取消')?.click() : null;
+      await sleep(250);
+      // 预设弹窗里出现 导入预设
+      [...document.querySelectorAll('button')].find((b) => b.textContent.includes('预设'))?.click();
+      await sleep(350);
+      const pm = [...document.querySelectorAll('.modal')].find((m) => m.querySelector('h3')?.textContent === '筛选预设');
+      res.presetImported = pm ? pm.innerText.includes('导入预设') : false;
+      pm ? [...pm.querySelectorAll('button')].find((b) => b.textContent.trim() === '关闭')?.click() : null;
+      await sleep(250);
+      const getMeta = (key) => new Promise((resolve, reject) => {
+        const r = indexedDB.open('pixiv-hyperrank', 3);
+        r.onsuccess = () => {
+          const d = r.result;
+          const tx = d.transaction('meta', 'readonly');
+          const q = tx.objectStore('meta').get(key);
+          q.onsuccess = () => { d.close(); resolve(q.result ? q.result.value : null); };
+          q.onerror = () => reject(q.error);
+        };
+        r.onerror = () => reject(r.error);
+      });
+      const bg = await getMeta('bookmarkGroups');
+      const ag = await getMeta('artistGroups');
+      const bmir = await getMeta('bookmarkMirrors');
+      const fmir = await getMeta('followingMirrors');
+      res.bookmarkGroupImported = !!bg && bg.byUser && bg.byUser['555'] && bg.byUser['555'].some((g) => g.name === '导入收藏组' && g.pids.includes(900000));
+      res.artistGroupImported = !!ag && ag.byUser && ag.byUser['555'] && ag.byUser['555'].some((g) => g.name === '导入画师组' && g.userIds.includes(2));
+      res.prefImported = !!bmir && bmir.byUser && bmir.byUser['555'] && bmir.byUser['555'].includePrivate === false && !!fmir && fmir.byUser && fmir.byUser['555'];
+      const vhCount = await new Promise((resolve, reject) => {
+        const r = indexedDB.open('pixiv-hyperrank', 3);
+        r.onsuccess = () => {
+          const d = r.result;
+          const tx = d.transaction('view_history', 'readonly');
+          const q = tx.objectStore('view_history').count();
+          q.onsuccess = () => { d.close(); resolve(q.result); };
+          q.onerror = () => reject(q.error);
+        };
+        r.onerror = () => reject(r.error);
+      });
+      res.viewHistoryCount = vhCount;
+      return JSON.stringify(res);
+    })()`,
+    awaitPromise: true,
+    returnByValue: true,
+  });
+  console.log('[feat5]', feat5.result.value);
+  const feat5Parsed = JSON.parse(feat5.result.value);
+
   const stats = await page.send('Runtime.evaluate', {
     expression: `JSON.stringify({ cards: document.querySelectorAll('.card').length, img: document.querySelectorAll('.card img').length })`,
     returnByValue: true,
@@ -700,6 +805,19 @@ try {
     feat4Parsed.artistBtn &&
     feat4Parsed.picker &&
     feat4Parsed.finalHits === 248 &&
+    feat5Parsed.modal &&
+    feat5Parsed.exportMsg &&
+    feat5Parsed.hasFileInput &&
+    feat5Parsed.preview &&
+    feat5Parsed.importMsg &&
+    feat5Parsed.mutatedHits === 0 &&
+    feat5Parsed.skeleton &&
+    feat5Parsed.historyImported &&
+    feat5Parsed.presetImported &&
+    feat5Parsed.bookmarkGroupImported &&
+    feat5Parsed.artistGroupImported &&
+    feat5Parsed.prefImported &&
+    feat5Parsed.viewHistoryCount >= 3 &&
     errs.length === 0;
   console.log('[wal-visible]', walVisible, '| [history]', parsed.hasHistory, parsed.historyCards, '| [mute]', parsed.hasMute, parsed.mutedHits);
   console.log(ok ? '\nUI 冒烟通过' : '\nUI 冒烟失败');

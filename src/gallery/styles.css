@@ -560,3 +560,9 @@ a.mute-pattern:hover { color: var(--accent); }
 .bookmark-toggle { gap: 6px; }
 .batchbar { background: rgba(56, 198, 255, 0.08); }
 .bookmark-groups .btn { height: 26px; }
+
+/* 备份与迁移 */
+.backup-checks { display: flex; flex-direction: column; gap: 6px; }
+.backup-checks label { font-size: 12.5px; cursor: pointer; justify-content: flex-start; }
+.backup-checks input[type='checkbox'] { accent-color: var(--accent); width: 15px; height: 15px; flex: 0 0 auto; }
+.backup-preview { display: flex; flex-direction: column; gap: 10px; }

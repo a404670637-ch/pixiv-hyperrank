@@ -65,6 +65,16 @@ import {
   type WorkColdRow,
 } from '../types';
 import {
+  ALL_BACKUP_SECTIONS,
+  applyBackupImport,
+  BACKUP_MAX_FILE_BYTES,
+  exportBackupSnapshot,
+  summarizeBackup,
+  validateBackupPayload,
+  type BackupSectionKey,
+  type HyperRankBackupV1,
+} from '../storage/backup';
+import {
   allGroupedArtistIds,
   createArtistGroup,
   deleteArtistGroup,
@@ -147,6 +157,17 @@ function jstDateFromSec(sec: number): string {
   return new Date((sec + 9 * 3600) * 1000).toISOString().slice(0, 10);
 }
 
+const BACKUP_SECTION_LABELS: Record<BackupSectionKey, string> = {
+  settings: '基础设置',
+  collections: '集合清单（Tag / 画师）',
+  searchHistory: '搜索历史',
+  filterPresets: '筛选预设',
+  muteRules: '全局屏蔽',
+  bookmarks: '收藏分组与偏好',
+  following: '画师分组与偏好',
+  viewHistory: '浏览历史（近 1 年）',
+};
+
 function presetDateLabel(spec: PresetDateSpec | undefined): string {
   if (!spec || spec.kind === 'none') return '不限日期';
   if (spec.kind === 'relative') return `近 ${spec.days} 天`;
@@ -223,6 +244,23 @@ export function App() {
   const [followFilter, setFollowFilter] = useState<'all' | 'public' | 'private' | 'ungrouped' | 'unfollowed'>('all');
   const [newArtistGroupName, setNewArtistGroupName] = useState('');
   const [artistPickerUid, setArtistPickerUid] = useState<number | null>(null);
+  const [showBackup, setShowBackup] = useState(false);
+  const [backupExportSel, setBackupExportSel] = useState({
+    base: true,
+    collections: true,
+    groups: true,
+    viewHistory: true,
+  });
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [backupMessage, setBackupMessage] = useState('');
+  const [backupError, setBackupError] = useState('');
+  const [backupPreview, setBackupPreview] = useState<{
+    backup: HyperRankBackupV1;
+    warnings: string[];
+    sections: Record<BackupSectionKey, boolean>;
+    mode: 'merge' | 'overwrite';
+    remap: boolean;
+  } | null>(null);
   const [searchHistory, setSearchHistory] = useState<SearchHistoryItem[]>([]);
   const [showPresets, setShowPresets] = useState(false);
   const [presetName, setPresetName] = useState('');
@@ -239,6 +277,7 @@ export function App() {
   const [showAuth, setShowAuth] = useState(false);
   const [showAdd, setShowAdd] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
+  const [historyRefreshKey, setHistoryRefreshKey] = useState(0);
   const engineDefaulted = useRef(false);
   const [oauthMsg, setOauthMsg] = useState('');
   const [refreshToken, setRefreshToken] = useState('');
@@ -776,6 +815,22 @@ export function App() {
     return m;
   }, [result]);
 
+  const backupRemapSource = useMemo(() => {
+    const p = backupPreview;
+    if (!p) return null;
+    const ids = new Set<number>();
+    for (const sec of [p.backup.data.bookmarks, p.backup.data.following]) {
+      if (!sec) continue;
+      for (const k of Object.keys(sec.prefsByUser ?? {})) ids.add(Number(k));
+      for (const k of Object.keys(sec.groupsByUser ?? {})) ids.add(Number(k));
+    }
+    ids.delete(Number.NaN);
+    if (ids.size !== 1) return null;
+    const [only] = [...ids];
+    if (!auth.userId || !/^\d+$/.test(auth.userId) || String(only) === auth.userId) return null;
+    return only;
+  }, [backupPreview, auth.userId]);
+
   const activeMeta = collections.find((c) => c.key === activeKey) ?? null;
   const taskRunning = task?.status === 'running' || task?.status === 'queued';
   const isBookmarkView = activeRef?.kind === 'bookmarks' || (activeKey?.startsWith('bookmarks:') ?? false);
@@ -900,6 +955,9 @@ export function App() {
             <button class="btn sm ghost" style="width:100%" onClick={() => setShowMute(true)}>
               🚫 全局屏蔽{muteRuleCount(muteRules) > 0 ? `（${muteRuleCount(muteRules)}）` : ''}
               {!muteRules.enabled ? ' · 已暂停' : ''}
+            </button>
+            <button class="btn sm ghost" style="width:100%" onClick={() => setShowBackup(true)}>
+              💾 备份与迁移
             </button>
           </section>
 
@@ -1657,6 +1715,147 @@ export function App() {
         </main>
       </div>
 
+      {showBackup ? (
+        <div class="mask" onClick={(e) => e.target === e.currentTarget && setShowBackup(false)}>
+          <div class="modal" style="width:min(620px,94vw)">
+            <h3>💾 备份与迁移</h3>
+            <p>
+              只导出个人配置、集合清单、本地分组与观看记录；<b>绝不含 OAuth 凭证、Cookie、密码和作品缓存</b>。导入全程不发起任何网络请求，也不会删除本地已有的作品快照。
+            </p>
+            <div class="section-title"><span>导出备份</span></div>
+            <div class="backup-checks">
+              <label class="row">
+                <input
+                  type="checkbox"
+                  checked={backupExportSel.base}
+                  onChange={(e) => setBackupExportSel((v) => ({ ...v, base: (e.target as HTMLInputElement).checked }))}
+                />
+                基础配置（设置 / 搜索历史 / 筛选预设 / 全局屏蔽）
+              </label>
+              <label class="row">
+                <input
+                  type="checkbox"
+                  checked={backupExportSel.collections}
+                  onChange={(e) => setBackupExportSel((v) => ({ ...v, collections: (e.target as HTMLInputElement).checked }))}
+                />
+                集合清单（Tag / 画师目录，不含作品数据）
+              </label>
+              <label class="row">
+                <input
+                  type="checkbox"
+                  checked={backupExportSel.groups}
+                  onChange={(e) => setBackupExportSel((v) => ({ ...v, groups: (e.target as HTMLInputElement).checked }))}
+                />
+                收藏与关注分组（本地收藏分组 / 画师分组及偏好）
+              </label>
+              <label class="row">
+                <input
+                  type="checkbox"
+                  checked={backupExportSel.viewHistory}
+                  onChange={(e) => setBackupExportSel((v) => ({ ...v, viewHistory: (e.target as HTMLInputElement).checked }))}
+                />
+                浏览历史（近 1 年记录）
+              </label>
+            </div>
+            <div class="row">
+              <button class="btn primary" onClick={() => void exportBackupNow()} disabled={backupBusy}>
+                导出 JSON 备份
+              </button>
+              <span class="bookmark-meta">文件名含日期时间；建议定期保存到安全位置。</span>
+            </div>
+            <div class="section-title"><span>导入备份</span></div>
+            <div class="row" style="flex-wrap:wrap">
+              <label class="btn sm" style="cursor:pointer">
+                选择备份文件 (.json)
+                <input
+                  type="file"
+                  accept="application/json,.json"
+                  style="display:none"
+                  onChange={(e) => void onBackupFile(e)}
+                />
+              </label>
+              {backupPreview ? (
+                <select
+                  class="select"
+                  style="width:auto"
+                  value={backupPreview.mode}
+                  onChange={(e) =>
+                    setBackupPreview({
+                      ...backupPreview,
+                      mode: (e.target as HTMLSelectElement).value as 'merge' | 'overwrite',
+                    })
+                  }
+                >
+                  <option value="merge">智能合并（推荐，不丢失本地数据）</option>
+                  <option value="overwrite">覆盖所选分类</option>
+                </select>
+              ) : null}
+            </div>
+            {backupError ? <div class="note" style="color:var(--warn)">{backupError}</div> : null}
+            {backupMessage ? <div class="note" style="color:var(--ok)">{backupMessage}</div> : null}
+            {backupPreview ? (
+              <div class="backup-preview">
+                <div class="note">
+                  来源：v{backupPreview.backup.appVersion} · 导出于 {fmtRelative(backupPreview.backup.exportedAt)} · 账号{' '}
+                  {backupPreview.backup.accounts.length
+                    ? backupPreview.backup.accounts.map((a) => `#${a.userId}${a.userName ? `（${a.userName}）` : ''}`).join('、')
+                    : '—'}
+                  <div style="margin-top:4px">包含：{summarizeBackup(backupPreview.backup).join(' · ') || '（空）'}</div>
+                  {backupPreview.warnings.length ? (
+                    <div style="margin-top:4px;color:var(--warn)">警告：{backupPreview.warnings.join('；')}</div>
+                  ) : null}
+                </div>
+                <div class="backup-checks">
+                  {ALL_BACKUP_SECTIONS.map((sec) => (
+                    <label class="row" key={sec}>
+                      <input
+                        type="checkbox"
+                        checked={backupPreview.sections[sec]}
+                        onChange={(e) =>
+                          setBackupPreview({
+                            ...backupPreview,
+                            sections: { ...backupPreview.sections, [sec]: (e.target as HTMLInputElement).checked },
+                          })
+                        }
+                      />
+                      {BACKUP_SECTION_LABELS[sec]}
+                      {backupPreview.backup.data[sec] === undefined ? '（备份中无）' : ''}
+                    </label>
+                  ))}
+                </div>
+                {backupRemapSource != null ? (
+                  <label class="row">
+                    <input
+                      type="checkbox"
+                      checked={backupPreview.remap}
+                      onChange={(e) => setBackupPreview({ ...backupPreview, remap: (e.target as HTMLInputElement).checked })}
+                    />
+                    将备份中原账号 #{backupRemapSource} 的分组映射到当前账号 #{auth.userId}
+                  </label>
+                ) : null}
+                <div class="note">
+                  智能合并：搜索历史/筛选预设/分组按 key、id、name 去重；已有本地集合保留快照与计数，集合清单只补缺失骨架。
+                  覆盖所选分类只替换所选配置与分组，不清空收藏夹/关注镜像的同步状态。导入后保持当前页面，仅即时刷新 Worker。
+                </div>
+                <div class="row">
+                  <button class="btn primary" onClick={() => void confirmBackupImport()} disabled={backupBusy}>
+                    确认导入
+                  </button>
+                  <button class="btn ghost" onClick={() => setBackupPreview(null)} disabled={backupBusy}>
+                    取消
+                  </button>
+                </div>
+              </div>
+            ) : null}
+            <div class="row">
+              <button class="btn ghost" onClick={() => setShowBackup(false)}>
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
       {showMute ? (
         <div class="mask" onClick={(e) => e.target === e.currentTarget && setShowMute(false)}>
           <div class="modal" style="width:min(640px,94vw)">
@@ -1815,6 +2014,7 @@ export function App() {
 
       {showHistory ? (
         <HistoryPanel
+          key={historyRefreshKey}
           onClose={() => setShowHistory(false)}
           onBookmark={toggleBookmark}
           onBlock={blockArtist}
@@ -2380,6 +2580,143 @@ export function App() {
     </div>
   );
 
+  function backupExportSections(): BackupSectionKey[] {
+    const out: BackupSectionKey[] = [];
+    if (backupExportSel.base) out.push('settings', 'searchHistory', 'filterPresets', 'muteRules');
+    if (backupExportSel.collections) out.push('collections');
+    if (backupExportSel.groups) out.push('bookmarks', 'following');
+    if (backupExportSel.viewHistory) out.push('viewHistory');
+    return out;
+  }
+
+  async function exportBackupNow(): Promise<void> {
+    setBackupBusy(true);
+    setBackupError('');
+    setBackupMessage('');
+    try {
+      const sections = backupExportSections();
+      if (sections.length === 0) {
+        setBackupError('请至少勾选一类要导出的内容');
+        return;
+      }
+      const version = chrome.runtime.getManifest().version;
+      const backup = await exportBackupSnapshot({ sections, appVersion: version });
+      const json = JSON.stringify(backup);
+      const blob = new Blob([json], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const d = new Date();
+      const pad = (n: number) => String(n).padStart(2, '0');
+      const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}`;
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `pixiv-hyperrank-backup-${stamp}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 2000);
+      setBackupMessage(`已导出备份（${(json.length / 1024).toFixed(1)} KB，${sections.length} 个分类）`);
+    } catch (err) {
+      setBackupError(`导出失败：${(err as Error).message}`);
+    } finally {
+      setBackupBusy(false);
+    }
+  }
+
+  async function onBackupFile(e: Event): Promise<void> {
+    const input = e.target as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file) return;
+    setBackupError('');
+    setBackupMessage('');
+    setBackupPreview(null);
+    if (file.size > BACKUP_MAX_FILE_BYTES) {
+      setBackupError('备份文件超过 50 MB 上限，已拒绝读取');
+      return;
+    }
+    try {
+      const text = await file.text();
+      let raw: unknown;
+      try {
+        raw = JSON.parse(text);
+      } catch {
+        setBackupError('文件不是有效的 JSON 格式');
+        return;
+      }
+      const result = validateBackupPayload(raw);
+      if (!result.ok || !result.backup) {
+        setBackupError(result.error ?? '备份文件校验失败');
+        return;
+      }
+      const sections = Object.fromEntries(
+        ALL_BACKUP_SECTIONS.map((sec) => [sec, result.backup!.data[sec] !== undefined]),
+      ) as Record<BackupSectionKey, boolean>;
+      if (!Object.values(sections).some(Boolean)) {
+        setBackupError('备份文件中没有可导入的分类');
+        return;
+      }
+      setBackupPreview({ backup: result.backup, warnings: result.warnings, sections, mode: 'merge', remap: false });
+    } catch (err) {
+      setBackupError(`读取备份失败：${(err as Error).message}`);
+    }
+  }
+
+  async function refreshAfterBackupImport(): Promise<void> {
+    const st = await send<Settings>({ type: 'hr:get-settings' });
+    if (st.ok && st.data) setSettings((prev) => ({ ...prev, ...st.data }));
+    const cols = await getCollections();
+    setCollections(cols);
+    setSearchHistory(await loadSearchHistory());
+    setFilterPresets(await loadFilterPresets());
+    const mr = await loadMuteRules();
+    muteRulesRef.current = mr;
+    setMuteRulesState(mr);
+    const eff = effectiveBlockedUsers(mr);
+    setBlocked(eff);
+    blockedRef.current = eff;
+    await workerRef.current?.setMuteRules(mr);
+    if (activeKeyRef.current) await loadCollection(activeKeyRef.current);
+    else await runQuery(filterRef.current);
+    // 浏览历史面板若正开着，用新 key 重挂载以重新读取导入后的 view_history。
+    setHistoryRefreshKey((k) => k + 1);
+  }
+
+  async function confirmBackupImport(): Promise<void> {
+    const p = backupPreview;
+    if (!p) return;
+    setBackupBusy(true);
+    setBackupError('');
+    setBackupMessage('');
+    try {
+      const tasks = await send<TaskCheckpoint[]>({ type: 'hr:get-tasks' });
+      if (
+        tasks.ok &&
+        tasks.data?.some(
+          (t) =>
+            (t.status === 'running' || t.status === 'queued') && Date.now() - (t.updatedAt || 0) < 120_000,
+        )
+      ) {
+        setBackupError('当前有后台同步任务运行中，请先暂停后再导入备份');
+        return;
+      }
+      const sections = ALL_BACKUP_SECTIONS.filter((sec) => p.sections[sec]);
+      if (sections.length === 0) {
+        setBackupError('请至少选择一个要导入的分类');
+        return;
+      }
+      const remap =
+        p.remap && auth.userId && /^\d+$/.test(auth.userId) ? Number(auth.userId) : undefined;
+      const summary = await applyBackupImport(p.backup, { sections, mode: p.mode, remapToUserId: remap });
+      await refreshAfterBackupImport();
+      setBackupPreview(null);
+      setBackupMessage(`导入完成：${summary.lines.join('；') || '无变更'}`);
+    } catch (err) {
+      setBackupError(`导入失败：${(err as Error).message}`);
+    } finally {
+      setBackupBusy(false);
+    }
+  }
+
   async function loadFollowMetaFor(key: string): Promise<void> {
     if (!key.startsWith('follow_feed:')) {
       followingMirrorRef.current = null;
@@ -2396,6 +2733,12 @@ export function App() {
     const groups = await loadArtistGroups(uid);
     artistGroupsRef.current = groups;
     setArtistGroupsState(groups);
+    if (artistGroupIdRef.current && !groups.some((g) => g.id === artistGroupIdRef.current)) {
+      artistGroupModeRef.current = 'all';
+      artistGroupIdRef.current = null;
+      setArtistGroupModeState('all');
+      setArtistGroupIdState(null);
+    }
   }
 
   async function applyFollowScope(): Promise<void> {
@@ -2494,7 +2837,8 @@ export function App() {
       }
       const mirrors = await loadFollowingMirrors();
       const latest = Object.values(mirrors.byUser)
-        .filter((m) => m.lastSyncedAt > 0 || m.userName || (m.feedState?.lastSyncedAt ?? 0) > 0)
+        // 空壳镜像（导入偏好创建、未真正同步）不参与离线回退。
+        .filter((m) => m.lastSyncedAt > 0 || (m.feedState?.lastSyncedAt ?? 0) > 0 || m.artists.length > 0)
         .sort(
           (a, b) =>
             Math.max(b.lastSyncedAt, b.feedState?.lastSyncedAt ?? 0) -
@@ -2630,6 +2974,12 @@ export function App() {
     const groups = await loadBookmarkGroups(uid);
     bookmarkGroupsRef.current = groups;
     setBookmarkGroupsState(groups);
+    if (bookmarkGroupIdRef.current && !groups.some((g) => g.id === bookmarkGroupIdRef.current)) {
+      bookmarkGroupModeRef.current = 'all';
+      bookmarkGroupIdRef.current = null;
+      setBookmarkGroupModeState('all');
+      setBookmarkGroupIdState(null);
+    }
   }
 
   async function applyBookmarkScope(): Promise<void> {
@@ -2703,7 +3053,14 @@ export function App() {
       }
       const mirrors = await loadBookmarkMirrors();
       const latest = Object.values(mirrors.byUser)
-        .filter((m) => m.lastTopSyncedAt > 0 || m.lastFullReconciledAt > 0 || m.userName)
+        // 只选真正同步过/有本地数据的镜像；导入偏好创建的空壳镜像（全空、lastSyncedAt=0）不参与离线回退。
+        .filter(
+          (m) =>
+            m.lastTopSyncedAt > 0 ||
+            m.lastFullReconciledAt > 0 ||
+            m.privatePids.length > 0 ||
+            m.removedPids.length > 0,
+        )
         .sort((a, b) => Math.max(b.lastTopSyncedAt, b.lastFullReconciledAt) - Math.max(a.lastTopSyncedAt, a.lastFullReconciledAt))[0];
       if (latest) {
         const key = bookmarkCollectionKey(latest.userId);
