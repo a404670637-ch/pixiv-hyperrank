@@ -3,6 +3,25 @@ import { QueryWorkerClient } from '../worker/worker-client';
 import type { WorkerStats } from '../worker/query.worker';
 import { getColdRows, getCollections, getSnapshotData, getTask, putColdRows, putCollection } from '../storage/repo';
 import {
+  clearSearchHistory,
+  loadSearchHistory,
+  recordSearch,
+  removeSearchHistory,
+  touchSearchHistory,
+  type SearchHistoryItem,
+} from '../storage/search-history';
+import {
+  FILTER_PRESET_LIMIT,
+  loadFilterPresets,
+  resolvePresetDate,
+  saveFilterPresets,
+  upsertFilterPreset,
+  type FilterPreset,
+  type PortableFilterSnapshot,
+  type PortableTagTerm,
+  type PresetDateSpec,
+} from '../storage/filter-presets';
+import {
   addMuteTagRule,
   addMuteUserRule,
   effectiveBlockedUsers,
@@ -93,6 +112,17 @@ function jstDateFromSec(sec: number): string {
   return new Date((sec + 9 * 3600) * 1000).toISOString().slice(0, 10);
 }
 
+function presetDateLabel(spec: PresetDateSpec | undefined): string {
+  if (!spec || spec.kind === 'none') return '不限日期';
+  if (spec.kind === 'relative') return `近 ${spec.days} 天`;
+  const st = spec.startSec ? jstDateFromSec(spec.startSec) : '';
+  const en = spec.endSec ? jstDateFromSec(spec.endSec) : '';
+  if (st && en) return `${st} ~ ${en}`;
+  if (st) return `${st} 起`;
+  if (en) return `至 ${en}`;
+  return '不限日期';
+}
+
 function upgradeThumb(url: string): string {
   if (!url) return '';
   // 缩略图形如 https://i.pximg.net/c/360x360_70/img-master/...，去掉裁剪段即原图
@@ -125,6 +155,12 @@ export function App() {
   const [muteTagInput, setMuteTagInput] = useState('');
   const [muteTagMode, setMuteTagMode] = useState<MuteTagMatchMode>('exact');
   const [muteUserInput, setMuteUserInput] = useState('');
+  const [searchHistory, setSearchHistory] = useState<SearchHistoryItem[]>([]);
+  const [showPresets, setShowPresets] = useState(false);
+  const [presetName, setPresetName] = useState('');
+  const [presetRelative, setPresetRelative] = useState(false);
+  const [presetRelativeDays, setPresetRelativeDays] = useState(30);
+  const [filterPresets, setFilterPresets] = useState<FilterPreset[]>([]);
   const [engineChoice, setEngineChoice] = useState<EngineKind>('web');
   const [bMode, setBMode] = useState<EngineBMode>('full');
   const [busy, setBusy] = useState(false);
@@ -324,12 +360,14 @@ export function App() {
     let disposed = false;
 
     void (async () => {
-      const [cols, st, authState, loadedMute, tasks] = await Promise.all([
+      const [cols, st, authState, loadedMute, tasks, loadedHistory, loadedPresets] = await Promise.all([
         getCollections(),
         send<Settings>({ type: 'hr:get-settings' }),
         send<AuthState>({ type: 'hr:get-auth' }),
         loadMuteRules(),
         send<TaskCheckpoint[]>({ type: 'hr:get-tasks' }),
+        loadSearchHistory(),
+        loadFilterPresets(),
       ]);
       if (disposed) return;
       setCollections(cols);
@@ -338,6 +376,8 @@ export function App() {
         setEngineChoice(st.data.defaultEngine);
       }
       if (authState.ok && authState.data) setAuth(authState.data);
+      setSearchHistory(loadedHistory);
+      setFilterPresets(loadedPresets);
       muteRulesRef.current = loadedMute;
       setMuteRulesState(loadedMute);
       const effectiveBlocked = effectiveBlockedUsers(loadedMute);
@@ -356,6 +396,12 @@ export function App() {
         setActiveRef(col);
         const key = collectionKeyOf(col);
         if (!disposed) {
+          try {
+            const hist = await recordSearch(col);
+            if (!disposed) setSearchHistory(hist);
+          } catch {
+            // 搜索历史失败不影响建库
+          }
           // 先装载本地快照，Smart Sync 才能拿到覆盖带边界
           await loadCollection(key);
           await startTask(col, engineParam ?? (st.data?.defaultEngine ?? 'web'));
@@ -1194,6 +1240,13 @@ export function App() {
               </span>
             ) : null}
             {busy ? <span class="stat">载入中…</span> : null}
+            <button
+              class="btn sm"
+              onClick={() => setShowPresets(true)}
+              title="保存 / 应用常用筛选预设"
+            >
+              ⭐ 预设{filterPresets.length > 0 ? `（${filterPresets.length}）` : ''}
+            </button>
             <div class="top-spacer" />
             <span class="stat" style="color:var(--dim)">
               <span class="kbd">←</span><span class="kbd">→</span> 浏览 · <span class="kbd">Enter</span> 详情 ·{' '}
@@ -1514,6 +1567,83 @@ export function App() {
         </div>
       ) : null}
 
+      {showPresets ? (
+        <div class="mask" onClick={(e) => e.target === e.currentTarget && setShowPresets(false)}>
+          <div class="modal" style="width:min(560px,92vw)">
+            <h3>筛选预设</h3>
+            <p>
+              预设只保存筛选条件与标签词（不保存 tagId），应用时按当前集合重新解析；不包含全局屏蔽、引擎和集合上限。
+            </p>
+            <div class="row">
+              <input
+                class="input grow"
+                placeholder="预设名称，例如：高人气横图"
+                value={presetName}
+                onInput={(e) => setPresetName((e.target as HTMLInputElement).value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void saveCurrentPreset();
+                }}
+              />
+              <button class="btn primary" onClick={() => void saveCurrentPreset()}>
+                保存当前筛选
+              </button>
+            </div>
+            {filter.dateStart || filter.dateEnd ? (
+              <div class="field">
+                <span>日期</span>
+                <span
+                  class={`switch ${presetRelative ? 'on' : ''}`}
+                  onClick={() => setPresetRelative((v) => !v)}
+                  title="开启后，预设按应用时往前 N 天动态计算"
+                />
+                <span>存为相对近</span>
+                <input
+                  class="input"
+                  style="width:72px"
+                  type="number"
+                  min={1}
+                  value={presetRelativeDays}
+                  disabled={!presetRelative}
+                  onInput={(e) => setPresetRelativeDays(Number((e.target as HTMLInputElement).value) || 30)}
+                />
+                <span>天</span>
+              </div>
+            ) : null}
+            <div class="preset-list">
+              {filterPresets.length === 0 ? (
+                <div class="mute-empty">还没有保存的预设。设置好筛选后点上面的「保存当前筛选」。</div>
+              ) : (
+                filterPresets.map((p) => (
+                  <div class="preset-item" key={p.id}>
+                    <div class="preset-main">
+                      <b>{p.name}</b>
+                      <div class="preset-meta">
+                        包含 {p.filter.includeTags.length} · 排除 {p.filter.excludeTags.length} ·{' '}
+                        {presetDateLabel(p.filter.dateSpec)}
+                      </div>
+                    </div>
+                    <div class="preset-actions">
+                      <button class="btn sm primary" onClick={() => void applyFilterPreset(p)}>
+                        应用
+                      </button>
+                      <button class="btn sm ghost" onClick={() => void renameFilterPreset(p)}>
+                        重命名
+                      </button>
+                      <button class="btn sm ghost" onClick={() => void deleteFilterPreset(p.id)}>
+                        删除
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+            <div class="row">
+              <button class="btn ghost" onClick={() => setShowPresets(false)}>关闭</button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
       {showAdd ? (
         <div class="mask" onClick={(e) => e.target === e.currentTarget && setShowAdd(false)}>
           <div class="modal" style="width:min(520px,92vw)">
@@ -1532,6 +1662,63 @@ export function App() {
                 if (e.key === 'Enter') void doAdd();
               }}
             />
+            {searchHistory.length > 0 ? (
+              <div class="history-list">
+                <div class="history-head">
+                  <span>最近搜索</span>
+                  <button class="btn sm ghost" onClick={() => void clearHistory()}>清空</button>
+                </div>
+                {searchHistory
+                  .filter((it) => !addValue.trim() || it.rawQuery.toLowerCase().includes(addValue.trim().toLowerCase()))
+                  .slice(0, 10)
+                  .map((it) => {
+                    const built = collections.some((c) => c.key === it.key);
+                    const range =
+                      it.kind === 'artist'
+                        ? '画师'
+                        : it.searchTarget === 'exact'
+                          ? '完全一致'
+                          : it.searchTarget === 'title_caption'
+                            ? '标题+说明'
+                            : '部分一致';
+                    return (
+                      <div
+                        class="history-item"
+                        key={it.key}
+                        onClick={() => void openHistoryItem(it)}
+                        title={built ? '本地已有集合：点击直接加载（0 网络请求）' : '点击填入表单'}
+                      >
+                        <span class="history-kind">{it.kind === 'tag' ? 'Tag' : '画师'}</span>
+                        <span class="history-q">{it.rawQuery}</span>
+                        <span class="badge">{range}</span>
+                        {built ? <span class="badge ok">已建库</span> : null}
+                        <span class="history-actions">
+                          <button
+                            class="btn sm ghost"
+                            title="填入表单"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              fillHistoryItem(it);
+                            }}
+                          >
+                            填入
+                          </button>
+                          <button
+                            class="btn sm ghost"
+                            title="删除这条历史"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void deleteHistoryItem(it.key);
+                            }}
+                          >
+                            ×
+                          </button>
+                        </span>
+                      </div>
+                    );
+                  })}
+              </div>
+            ) : null}
             {addKind === 'tag' ? (
               <div class="field">
                 <span title="对齐 Pixiv 搜索框的三档匹配范围">匹配范围</span>
@@ -1589,6 +1776,193 @@ export function App() {
     </div>
   );
 
+  function fillHistoryItem(item: SearchHistoryItem): void {
+    setAddKind(item.kind);
+    setAddValue(item.rawQuery);
+    if (item.kind === 'tag') setAddTarget(item.searchTarget ?? 'partial');
+  }
+
+  async function openHistoryItem(item: SearchHistoryItem): Promise<void> {
+    if (collections.some((c) => c.key === item.key)) {
+      const col: CollectionRef = {
+        kind: item.kind,
+        id: item.normalizedQuery,
+        label: item.label ?? item.rawQuery,
+        searchTarget: item.kind === 'tag' ? item.searchTarget ?? 'partial' : undefined,
+      };
+      setShowAdd(false);
+      setActiveRef(col);
+      await loadCollection(item.key);
+      try {
+        setSearchHistory(await touchSearchHistory(item.key));
+      } catch {
+        // ignore
+      }
+    } else {
+      fillHistoryItem(item);
+    }
+  }
+
+  async function deleteHistoryItem(key: string): Promise<void> {
+    try {
+      setSearchHistory(await removeSearchHistory(key));
+    } catch {
+      // ignore
+    }
+  }
+
+  async function clearHistory(): Promise<void> {
+    try {
+      await clearSearchHistory();
+      setSearchHistory([]);
+    } catch {
+      // ignore
+    }
+  }
+
+  function parseTagTokens(text: string): string[] {
+    return text
+      .split(/[,，\s]+/)
+      .map((x) => x.trim())
+      .filter(Boolean);
+  }
+
+  function snapshotCurrentFilter(): PortableFilterSnapshot {
+    const mode: 'contains' | 'exact' = filter.tagMatchMode === 'exact' ? 'exact' : 'contains';
+    const hasDates = !!(filter.dateStart || filter.dateEnd);
+    const dateSpec: PresetDateSpec = !hasDates
+      ? { kind: 'none' }
+      : presetRelative
+        ? { kind: 'relative', days: Math.max(1, Math.floor(presetRelativeDays) || 30) }
+        : {
+            kind: 'absolute',
+            startSec: filter.dateStart || undefined,
+            endSec: filter.dateEnd || undefined,
+          };
+    return {
+      sortMode: filter.sortMode,
+      hideAI: filter.hideAI,
+      hideSuspectedAI: filter.hideSuspectedAI,
+      hideBookmarked: filter.hideBookmarked,
+      r18Mode: filter.r18Mode,
+      minBookmarks: filter.minBookmarks,
+      minWidth: filter.minWidth,
+      minHeight: filter.minHeight,
+      orientation: filter.orientation,
+      singlePageOnly: filter.singlePageOnly,
+      maxPerArtist: filter.maxPerArtist,
+      tagMatchMode: mode,
+      dateSpec,
+      includeTags: parseTagTokens(tagInclude).map((pattern) => ({ pattern, mode })),
+      excludeTags: parseTagTokens(tagExclude).map((pattern) => ({ pattern, mode })),
+    };
+  }
+
+  async function saveCurrentPreset(): Promise<void> {
+    const name = presetName.trim();
+    if (!name) {
+      showToast('warn', '请先输入预设名称');
+      return;
+    }
+    try {
+      const snap = snapshotCurrentFilter();
+      const next = upsertFilterPreset(filterPresets, name, snap);
+      const saved = await saveFilterPresets(next);
+      setFilterPresets(saved);
+      setPresetName('');
+      showToast('info', `已保存预设「${name}」`);
+    } catch (err) {
+      showToast('error', `保存预设失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function applyFilterPreset(preset: FilterPreset): Promise<void> {
+    const w = workerRef.current;
+    if (!w) {
+      showToast('warn', '本地索引尚未就绪');
+      return;
+    }
+    const f = preset.filter;
+    const missing: string[] = [];
+    const resolveTerm = async (term: PortableTagTerm): Promise<number[]> => {
+      if (term.mode === 'exact') {
+        const r = await w.resolveTags([term.pattern]);
+        return r.ids;
+      }
+      const r = await w.fuzzyTags(term.pattern, 200);
+      return r.ids;
+    };
+    try {
+      const includeTagGroups: number[][] = [];
+      for (const term of f.includeTags ?? []) {
+        const ids = await resolveTerm(term);
+        if (ids.length === 0) missing.push(term.pattern);
+        // 未命中的包含标签保留空组：查询结果应为 0，而不是静默放行。
+        includeTagGroups.push(ids);
+      }
+      const excludeTagGroups: number[][] = [];
+      for (const term of f.excludeTags ?? []) {
+        const ids = await resolveTerm(term);
+        if (ids.length > 0) excludeTagGroups.push(ids);
+      }
+      const { dateStart, dateEnd } = resolvePresetDate(f.dateSpec ?? { kind: 'none' }, Math.floor(Date.now() / 1000));
+      const next: GalleryFilter = {
+        ...DEFAULT_FILTER,
+        sortMode: f.sortMode ?? 'bookmarks',
+        hideAI: !!f.hideAI,
+        hideSuspectedAI: !!f.hideSuspectedAI,
+        hideBookmarked: !!f.hideBookmarked,
+        r18Mode: f.r18Mode ?? 'all',
+        minBookmarks: f.minBookmarks ?? 0,
+        minWidth: f.minWidth ?? 0,
+        minHeight: f.minHeight ?? 0,
+        orientation: f.orientation ?? 'all',
+        singlePageOnly: !!f.singlePageOnly,
+        maxPerArtist: f.maxPerArtist ?? 0,
+        tagMatchMode: f.tagMatchMode ?? 'contains',
+        includeTagGroups,
+        excludeTagGroups,
+        includeTagIds: [],
+        excludeTagIds: [],
+        blockedUserIds: [],
+        dateStart,
+        dateEnd,
+      };
+      setTagInclude((f.includeTags ?? []).map((t) => t.pattern).join(' '));
+      setTagExclude((f.excludeTags ?? []).map((t) => t.pattern).join(' '));
+      if (missing.length > 0) {
+        setTagSummary(`预设「${preset.name}」：当前集合没有标签 ${missing.join('、')}（包含条件按 0 条处理）`);
+        showToast('warn', `当前集合缺少标签：${missing.join('、')}，结果将为 0 条`);
+      } else {
+        setTagSummary(`已应用预设「${preset.name}」`);
+        showToast('info', `已应用预设「${preset.name}」`);
+      }
+      setFilter(next);
+      setShowPresets(false);
+    } catch (err) {
+      showToast('error', `应用预设失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function deleteFilterPreset(id: string): Promise<void> {
+    try {
+      setFilterPresets(await saveFilterPresets(filterPresets.filter((p) => p.id !== id)));
+    } catch {
+      // ignore
+    }
+  }
+
+  async function renameFilterPreset(preset: FilterPreset): Promise<void> {
+    const name = window.prompt('预设名称', preset.name)?.trim();
+    if (!name || name === preset.name) return;
+    try {
+      const next = filterPresets.map((p) => (p.id === preset.id ? { ...p, name, updatedAt: Date.now() } : p));
+      setFilterPresets(await saveFilterPresets(next));
+    } catch {
+      // ignore
+    }
+  }
+
   async function doAdd(): Promise<void> {
     const raw = normalizeSearchQuery(addValue);
     if (!raw) return;
@@ -1607,6 +1981,12 @@ export function App() {
     setAddValue('');
     setActiveRef(col);
     const key = collectionKeyOf(col);
+    try {
+      const hist = await recordSearch(col);
+      setSearchHistory(hist);
+    } catch {
+      // ignore
+    }
     await loadCollection(key);
     await startTask(col, engineChoice, engineChoice === 'app' ? 'smart' : 'full');
     const list = await send<TaskCheckpoint[]>({ type: 'hr:get-tasks' });

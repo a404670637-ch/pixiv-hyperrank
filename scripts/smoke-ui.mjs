@@ -184,6 +184,23 @@ const seedScript = `(async () => {
     value: { version: 1, enabled: true, tags: [], keywords: [], users: [{ userId: 99999, userName: '测试画师', addedAt: nowMs }] },
     updatedAt: nowMs,
   });
+  mtx.objectStore('meta').put({
+    key: 'searchHistory',
+    value: { version: 1, items: [
+      { key: 'tag:demo', kind: 'tag', rawQuery: 'demo', normalizedQuery: 'demo', searchTarget: 'partial', label: 'Demo', lastUsedAt: nowMs - 1000, useCount: 3 },
+      { key: 'tag:neverbuilt::exact', kind: 'tag', rawQuery: 'neverbuilt', normalizedQuery: 'neverbuilt', searchTarget: 'exact', label: 'neverbuilt · 完全一致', lastUsedAt: nowMs - 2000, useCount: 1 },
+      { key: 'artist:12345', kind: 'artist', rawQuery: '12345', normalizedQuery: '12345', label: '画师 12345', lastUsedAt: nowMs - 3000, useCount: 2 },
+    ] },
+    updatedAt: nowMs,
+  });
+  mtx.objectStore('meta').put({
+    key: 'filterPresets',
+    value: { version: 1, items: [
+      { id: 'p_demo', name: '全部 demo', filter: { sortMode: 'bookmarks', hideAI: false, hideSuspectedAI: false, hideBookmarked: false, r18Mode: 'all', minBookmarks: 0, minWidth: 0, minHeight: 0, orientation: 'all', singlePageOnly: false, maxPerArtist: 0, tagMatchMode: 'exact', dateSpec: { kind: 'none' }, includeTags: [{ pattern: 'demo', mode: 'exact' }], excludeTags: [] }, createdAt: nowMs, updatedAt: nowMs },
+      { id: 'p_missing', name: '缺失标签', filter: { sortMode: 'bookmarks', hideAI: false, hideSuspectedAI: false, hideBookmarked: false, r18Mode: 'all', minBookmarks: 0, minWidth: 0, minHeight: 0, orientation: 'all', singlePageOnly: false, maxPerArtist: 0, tagMatchMode: 'exact', dateSpec: { kind: 'none' }, includeTags: [{ pattern: 'zzz_missing', mode: 'exact' }], excludeTags: [] }, createdAt: nowMs - 1, updatedAt: nowMs - 1 },
+    ] },
+    updatedAt: nowMs,
+  });
   await new Promise((res, rej) => { mtx.oncomplete = res; mtx.onerror = () => rej(mtx.error); });
   const vtx = db.transaction('view_history', 'readwrite');
   vtx.objectStore('view_history').put({ pid: 900000, viewedAt: nowMs - 5 * 60_000, viewCount: 3, sourceCollectionKey: 'tag:demo' });
@@ -295,6 +312,90 @@ try {
   });
   console.log('[check]', check.result.value);
 
+  // ------------------------------------------------------------------ 功能 2：搜索历史 + 筛选预设
+  const feat2 = await page.send('Runtime.evaluate', {
+    expression: `(async () => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const hit = () => { const el = document.querySelector('.statsbar .stat.accent b'); return el ? Number(el.textContent.replace(/[^0-9]/g, '')) : -1; };
+      const modalByTitle = (t) => [...document.querySelectorAll('.modal')].find((m) => m.querySelector('h3')?.textContent === t);
+      const res = {};
+      [...document.querySelectorAll('button')].find((b) => b.textContent.includes('新建建库'))?.click();
+      await sleep(350);
+      let am = modalByTitle('新建建库');
+      res.addModal = !!am;
+      res.historyCount = am ? am.querySelectorAll('.history-item').length : 0;
+      res.historyHasBuilt = am ? am.innerText.includes('已建库') : false;
+      res.historyHasKinds = am ? am.innerText.includes('Tag') && am.innerText.includes('画师') : false;
+      const miss = am ? [...am.querySelectorAll('.history-item')].find((x) => x.textContent.includes('neverbuilt')) : null;
+      miss?.click();
+      await sleep(200);
+      const inp = am ? am.querySelector('input.input') : null;
+      res.filledQuery = inp ? inp.value : '';
+      res.staysOpen = !!modalByTitle('新建建库');
+      res.noNewTask = !document.body.innerText.includes('正在建库：neverbuilt');
+      if (inp) { inp.value = ''; inp.dispatchEvent(new Event('input', { bubbles: true })); }
+      await sleep(200);
+      am = modalByTitle('新建建库');
+      const built = am ? [...am.querySelectorAll('.history-item')].find((x) => x.textContent.includes('demo')) : null;
+      res.builtFound = !!built;
+      built?.click();
+      await sleep(1300);
+      res.addClosed = !modalByTitle('新建建库');
+      [...document.querySelectorAll('button')].find((b) => b.textContent.includes('预设'))?.click();
+      await sleep(400);
+      let pm = modalByTitle('筛选预设');
+      res.presetModal = !!pm;
+      res.presetCount = pm ? pm.querySelectorAll('.preset-item').length : 0;
+      res.presetNames = pm ? [...pm.querySelectorAll('.preset-item b')].map((x) => x.textContent) : [];
+      const applyByName = (name) => {
+        const item = [...pm.querySelectorAll('.preset-item')].find((x) => x.querySelector('b')?.textContent === name);
+        const btn = item ? [...item.querySelectorAll('button')].find((x) => x.textContent.trim() === '应用') : null;
+        btn?.click();
+        return !!btn;
+      };
+      res.appliedDemo = applyByName('全部 demo');
+      await sleep(1000);
+      res.hitsAfterDemo = hit();
+      const incInput = [...document.querySelectorAll('input.input')].find((x) => x.placeholder && x.placeholder.includes('包含标签'));
+      res.tagInclude = incInput ? incInput.value : '';
+      res.summaryApplied = document.body.innerText.includes('已应用预设「全部 demo」');
+      [...document.querySelectorAll('button')].find((b) => b.textContent.includes('预设'))?.click();
+      await sleep(400);
+      pm = modalByTitle('筛选预设');
+      res.appliedMissing = applyByName('缺失标签');
+      await sleep(1000);
+      res.hitsMissing = hit();
+      res.missingWarn = document.body.innerText.includes('当前集合没有标签') || document.body.innerText.includes('结果将为 0');
+      [...document.querySelectorAll('button')].find((b) => b.textContent.includes('预设'))?.click();
+      await sleep(400);
+      pm = modalByTitle('筛选预设');
+      applyByName('全部 demo');
+      await sleep(900);
+      [...document.querySelectorAll('button')].find((b) => b.textContent.includes('预设'))?.click();
+      await sleep(400);
+      pm = modalByTitle('筛选预设');
+      const nameInput = pm ? [...pm.querySelectorAll('input.input')].find((x) => x.placeholder && x.placeholder.includes('预设名称')) : null;
+      if (nameInput) { nameInput.value = '新预设'; nameInput.dispatchEvent(new Event('input', { bubbles: true })); }
+      await sleep(150);
+      const saveBtn = pm ? [...pm.querySelectorAll('button')].find((b) => b.textContent.includes('保存当前筛选')) : null;
+      res.saveClicked = !!saveBtn;
+      saveBtn?.click();
+      await sleep(800);
+      pm = modalByTitle('筛选预设');
+      res.presetSaved = pm ? [...pm.querySelectorAll('.preset-item b')].some((x) => x.textContent === '新预设') : false;
+      res.presetCountAfter = pm ? pm.querySelectorAll('.preset-item').length : 0;
+      const closeP = pm ? [...pm.querySelectorAll('button')].find((b) => b.textContent.trim() === '关闭') : null;
+      closeP?.click();
+      await sleep(300);
+      res.finalHits = hit();
+      return JSON.stringify(res);
+    })()`,
+    awaitPromise: true,
+    returnByValue: true,
+  });
+  console.log('[feat2]', feat2.result.value);
+  const feat2Parsed = JSON.parse(feat2.result.value);
+
   const stats = await page.send('Runtime.evaluate', {
     expression: `JSON.stringify({ cards: document.querySelectorAll('.card').length, img: document.querySelectorAll('.card img').length })`,
     returnByValue: true,
@@ -334,6 +435,24 @@ try {
     !parsed.engineOverflow &&
     narrowParsed.count === 2 &&
     !narrowParsed.overflow &&
+    feat2Parsed.addModal &&
+    feat2Parsed.historyCount === 3 &&
+    feat2Parsed.historyHasBuilt &&
+    feat2Parsed.filledQuery === 'neverbuilt' &&
+    feat2Parsed.staysOpen &&
+    feat2Parsed.builtFound &&
+    feat2Parsed.addClosed &&
+    feat2Parsed.presetModal &&
+    feat2Parsed.presetCount === 2 &&
+    feat2Parsed.hitsAfterDemo === 275 &&
+    feat2Parsed.tagInclude === 'demo' &&
+    feat2Parsed.summaryApplied &&
+    feat2Parsed.hitsMissing === 0 &&
+    feat2Parsed.missingWarn &&
+    feat2Parsed.saveClicked &&
+    feat2Parsed.presetSaved &&
+    feat2Parsed.presetCountAfter === 3 &&
+    feat2Parsed.finalHits === 275 &&
     errs.length === 0;
   console.log('[wal-visible]', walVisible, '| [history]', parsed.hasHistory, parsed.historyCards, '| [mute]', parsed.hasMute, parsed.mutedHits);
   console.log(ok ? '\nUI 冒烟通过' : '\nUI 冒烟失败');
