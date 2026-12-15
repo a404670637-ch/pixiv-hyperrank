@@ -60,6 +60,12 @@ async function syncFollowingList(client: PixivAppClient, ctx: EngineContext, mir
   const now = Date.now();
   const streams: Array<'public' | 'private'> = mirror.includePrivate ? ['public', 'private'] : ['public'];
   let totalVisible = 0;
+  const streamResults: Array<{
+    stream: 'public' | 'private';
+    seen: Set<number>;
+    complete: boolean;
+    truncated: boolean;
+  }> = [];
 
   for (const stream of streams) {
     const seen = new Set<number>();
@@ -131,15 +137,7 @@ async function syncFollowingList(client: PixivAppClient, ctx: EngineContext, mir
 
     if (!complete && !truncated && pages >= MAX_LIST_PAGES) truncated = true;
     totalVisible += seen.size;
-
-    // 只有本流自然翻到底且未截断，才把本流中未出现的旧关注软标记为已取关。
-    if (complete && !truncated) {
-      for (const a of mirror.artists) {
-        if (a.restrict === stream && !seen.has(a.userId) && !a.unfollowedAt) {
-          a.unfollowedAt = now;
-        }
-      }
-    }
+    streamResults.push({ stream, seen, complete, truncated });
     if (stream === 'public') mirror.publicTruncated = truncated ? true : undefined;
     else mirror.privateTruncated = truncated ? true : undefined;
     await saveFollowingMirror(mirror);
@@ -147,6 +145,18 @@ async function syncFollowingList(client: PixivAppClient, ctx: EngineContext, mir
       message: `${stream === 'public' ? '公开' : '私密'}关注同步${complete ? '完成' : truncated ? '被服务端截断（本次不做取关清理）' : '未完成'}：本流 ${seen.size} 位`,
     });
   }
+
+  // 先跑完本轮启用的全部流，再汇总结算取关：
+  // 公开↔私密互转的画师只会出现在另一条流中，不能被单流差集误标取关。
+  const seenAll = new Set<number>();
+  for (const r of streamResults) for (const id of r.seen) seenAll.add(id);
+  const ranStreams = new Map(streamResults.map((r) => [r.stream, r]));
+  for (const a of mirror.artists) {
+    if (a.unfollowedAt || seenAll.has(a.userId)) continue;
+    const r = ranStreams.get(a.restrict);
+    if (r && r.complete && !r.truncated) a.unfollowedAt = now;
+  }
+  await saveFollowingMirror(mirror);
 
   mirror.lastSyncedAt = now;
   await saveFollowingMirror(mirror);
@@ -232,14 +242,32 @@ async function syncFollowFeed(
   ctx: EngineContext,
   mirror: FollowingMirrorState,
   mode: 'smart' | 'full',
+  forceFull = false,
 ): Promise<void> {
   if (!mirror.feedState) mirror.feedState = emptyFeedState();
   const state = mirror.feedState;
   const restrict: 'all' | 'public' = mirror.includePrivate ? 'all' : 'public';
 
-  // 增量条件：已有 verifiedHeadTs，且没有进行中的断点（或断点本身就是增量拉取）。
-  const resume = state.pendingOffset != null;
-  const incremental = state.verifiedHeadTs != null;
+  // offset 分页长暂停（>12h）后顶部可能已有新图：丢弃旧断点从 0 重跑（幂等去重，不漏图）。
+  let resume = state.pendingOffset != null && !forceFull;
+  if (resume && state.pendingStartedAt && Date.now() - state.pendingStartedAt > 12 * 3600_000) {
+    state.pendingOffset = null;
+    state.pendingHeadTs = null;
+    state.pendingHeadPids = [];
+    state.pendingStartedAt = 0;
+    resume = false;
+    await saveFollowingMirror(mirror);
+    await ctx.report({ message: '关注新作断点已超过 12 小时，丢弃旧 offset 从最新重新追新…' });
+  }
+  if (forceFull) {
+    state.pendingOffset = null;
+    state.pendingHeadTs = null;
+    state.pendingHeadPids = [];
+    state.pendingStartedAt = 0;
+  }
+
+  // 增量条件：已有 verifiedHeadTs；forceFull（刚开启包含私密）时强制完整刷新当前窗口。
+  const incremental = !forceFull && state.verifiedHeadTs != null;
   let offset = resume ? (state.pendingOffset ?? 0) : 0;
   let pendingHeadTs = resume ? state.pendingHeadTs : null;
   let pendingHeadPids = resume ? state.pendingHeadPids : [];
@@ -247,9 +275,11 @@ async function syncFollowFeed(
   let pages = 0;
   let truncated = false;
   let commit = false;
-  const prevHead = state.verifiedHeadTs;
+  const prevHead = incremental ? state.verifiedHeadTs : null;
   const anchorSet = new Set(state.headAnchorPids);
   const firstPageOfRun = !resume;
+  const pendingStartedAt = resume ? state.pendingStartedAt || Date.now() : Date.now();
+  const seenArtistIds = new Set<number>();
 
   await ctx.report({
     phase: mode === 'full' ? 'full' : 'top',
@@ -277,6 +307,7 @@ async function syncFollowFeed(
     pages++;
     const illusts = visibleIllusts(page);
     const ids = illusts.map((it) => it.id);
+    for (const it of illusts) if (it.user?.id) seenArtistIds.add(it.user.id);
     // 已知判定必须在入库之前
     const knownBefore = ids.length > 0 ? await ctx.hasPids(ids) : [];
     let anchorHits = 0;
@@ -313,6 +344,7 @@ async function syncFollowFeed(
     state.pendingOffset = offset;
     state.pendingHeadTs = pendingHeadTs;
     state.pendingHeadPids = pendingHeadPids;
+    state.pendingStartedAt = pendingStartedAt;
     await saveFollowingMirror(mirror);
     await ctx.report({
       message: `${feedLabel(mirror)}：第 ${pages} 页（本页 ${ids.length} 条），累计本次 ${ctx.task.scanned} 条；继续…`,
@@ -338,9 +370,21 @@ async function syncFollowFeed(
   state.pendingOffset = null;
   state.pendingHeadTs = null;
   state.pendingHeadPids = [];
+  state.pendingStartedAt = 0;
+  state.lastIncludePrivate = mirror.includePrivate;
   const nowSec = Math.floor(Date.now() / 1000);
   state.lastSyncedAt = nowSec;
-  if (mode === 'full') state.lastFullRefreshAt = nowSec;
+  if (mode === 'full' || forceFull) state.lastFullRefreshAt = nowSec;
+  // 新作里出现了关注列表镜像中不存在的画师：标记关注列表为脏，下次常规同步会先刷新列表。
+  if (seenArtistIds.size > 0) {
+    const known = new Set(mirror.artists.map((a) => a.userId));
+    for (const id of seenArtistIds) {
+      if (!known.has(id)) {
+        mirror.lastSyncedAt = 0;
+        break;
+      }
+    }
+  }
   await saveFollowingMirror(mirror);
   await ctx.report({
     message: truncated
@@ -380,6 +424,11 @@ export async function runFollowFeedEngine(ref: { kind: string; id: string; label
     await syncFollowingList(client, ctx, mirror);
   }
 
-  await syncFollowFeed(client, ctx, mirror, action === 'full' ? 'full' : 'smart');
+  // 之前关闭私密、现在开启：强制做一次完整窗口刷新，避免增量早停漏掉私密画师的旧新作。
+  const privateTurnedOn =
+    action !== 'full' &&
+    mirror.feedState?.lastIncludePrivate === false &&
+    mirror.includePrivate === true;
+  await syncFollowFeed(client, ctx, mirror, action === 'full' ? 'full' : 'smart', privateTurnedOn);
   return { scanned: ctx.task.scanned, stored: ctx.task.stored, truncated: false };
 }

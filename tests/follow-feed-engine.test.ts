@@ -116,6 +116,8 @@ function emptyFeed() {
     pendingOffset: null as number | null,
     pendingHeadTs: null as number | null,
     pendingHeadPids: [] as number[],
+    lastIncludePrivate: undefined as boolean | undefined,
+    pendingStartedAt: 0,
   };
 }
 
@@ -255,6 +257,27 @@ describe('following list sync', () => {
   });
 });
 
+  it('公开↔私密互转：两流都跑完后再汇总结算，不误标取关', async () => {
+    h.mirror = makeMirror({
+      includePrivate: true,
+      artists: [
+        { userId: 10, userName: 'movedToPublic', restrict: 'private', orderIndex: 0, firstSeenAt: 1 },
+        { userId: 20, userName: 'movedToPrivate', restrict: 'public', orderIndex: 1, firstSeenAt: 1 },
+        { userId: 30, userName: 'gone', restrict: 'public', orderIndex: 2, firstSeenAt: 1 },
+      ],
+    });
+    h.followingPages.set('public:0', followingPage([{ id: 10 }], 'public', null));
+    h.followingPages.set('private:0', followingPage([{ id: 20 }], 'private', null));
+    await runFollowFeedEngine(REF, makeCtx('top'));
+    const m = h.mirror as FollowingMirrorState;
+    const byId = new Map(m.artists.map((a) => [a.userId, a]));
+    expect(byId.get(10)?.restrict).toBe('public');
+    expect(byId.get(10)?.unfollowedAt).toBeUndefined();
+    expect(byId.get(20)?.restrict).toBe('private');
+    expect(byId.get(20)?.unfollowedAt).toBeUndefined();
+    expect(byId.get(30)?.unfollowedAt).toBeGreaterThan(0);
+  });
+
 describe('follow feed sync', () => {
   it('首次同步：翻到 next_url=null，跳过不可见占位，建立 verifiedHeadTs 与归档作品', async () => {
     h.mirror = makeMirror({ includePrivate: false, lastSyncedAt: Date.now() }); // 关注列表新鲜，跳过列表同步
@@ -325,5 +348,71 @@ describe('follow feed sync', () => {
     expect(m.feedState?.pendingOffset).toBeNull();
     expect(m.feedState?.verifiedHeadTs).toBe(T);
     expect(h.fetchedFeed).toEqual(['public:0', 'public:30']);
+  });
+
+  it('关闭包含私密后再开启：自动完整刷新当前窗口，不因旧水位线早停漏掉私密画师作品', async () => {
+    const T = 1_800_000_000;
+    const old = new Set<number>();
+    for (let i = 1; i <= 40; i++) old.add(i);
+    h.known = new Set(old);
+    h.before = new Set(old);
+    h.mirror = makeMirror({
+      includePrivate: true,
+      lastSyncedAt: Date.now(),
+      feedState: {
+        ...emptyFeed(),
+        verifiedHeadTs: T,
+        headAnchorPids: [1, 2, 3],
+        lastSyncedAt: T - 100,
+        lastIncludePrivate: false,
+      },
+    });
+    h.feedPages.set(
+      'all:0',
+      feedPage([illust(41, T + 100), ...Array.from({ length: 29 }, (_, i) => illust(i + 1, T - 1000 - i))], 30),
+    );
+    h.feedPages.set(
+      'all:30',
+      feedPage(Array.from({ length: 30 }, (_, i) => illust(i + 11, T - 90_000 - i)), 60),
+    );
+    h.feedPages.set('all:60', feedPage([illust(42, T - 90_000)], null));
+    const ctx = makeCtx('smart');
+    const res = await runFollowFeedEngine(REF, ctx);
+    expect(h.fetchedFeed).toEqual(['all:0', 'all:30', 'all:60']);
+    expect(res.stored).toBe(2);
+    expect(h.known.has(42)).toBe(true);
+    const m = h.mirror as FollowingMirrorState;
+    expect(m.feedState?.verifiedHeadTs).toBe(T + 100);
+    expect(m.feedState?.lastIncludePrivate).toBe(true);
+    expect(m.feedState?.lastFullRefreshAt).toBeGreaterThan(0);
+  });
+
+  it('offset 断点超过 12 小时自动丢弃，从 offset 0 重新追新', async () => {
+    const T = 1_800_000_000;
+    h.known = new Set([1, 2]);
+    h.before = new Set([1, 2]);
+    h.mirror = makeMirror({
+      includePrivate: false,
+      lastSyncedAt: Date.now(),
+      feedState: {
+        ...emptyFeed(),
+        verifiedHeadTs: T,
+        pendingOffset: 30,
+        pendingHeadTs: T + 5,
+        pendingHeadPids: [3],
+        pendingStartedAt: Date.now() - 13 * 3600_000,
+      },
+    });
+    h.feedPages.set(
+      'public:0',
+      feedPage([illust(1, T - 10), illust(2, T - 20), illust(3, T + 100)], 30),
+    );
+    h.feedPages.set('public:30', feedPage([illust(3, T + 100)], null));
+    const ctx = makeCtx('smart');
+    await runFollowFeedEngine(REF, ctx);
+    expect(h.fetchedFeed).toEqual(['public:0', 'public:30']);
+    const m = h.mirror as FollowingMirrorState;
+    expect(m.feedState?.verifiedHeadTs).toBe(T + 100);
+    expect(m.feedState?.pendingOffset).toBeNull();
   });
 });

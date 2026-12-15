@@ -23,6 +23,8 @@ export function emptyFeedState(): FollowFeedState {
     pendingOffset: null,
     pendingHeadTs: null,
     pendingHeadPids: [],
+    lastIncludePrivate: undefined,
+    pendingStartedAt: 0,
   };
 }
 
@@ -65,6 +67,8 @@ function sanitizeFeed(x: unknown): FollowFeedState {
     pendingOffset: typeof f.pendingOffset === 'number' && Number.isFinite(f.pendingOffset) ? f.pendingOffset : null,
     pendingHeadTs: typeof f.pendingHeadTs === 'number' ? f.pendingHeadTs : null,
     pendingHeadPids: pids(f.pendingHeadPids),
+    lastIncludePrivate: typeof f.lastIncludePrivate === 'boolean' ? f.lastIncludePrivate : undefined,
+    pendingStartedAt: typeof f.pendingStartedAt === 'number' ? f.pendingStartedAt : 0,
   };
 }
 

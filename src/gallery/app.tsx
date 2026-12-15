@@ -2485,7 +2485,7 @@ export function App() {
         uname = res.data.userName;
       }
     }
-    if (!uid) {
+    if (!uid || !/^\d+$/.test(String(uid))) {
       const existing = collections.find((c) => c.kind === 'follow_feed');
       if (existing) {
         setActiveRef({ kind: 'follow_feed', id: existing.id, label: existing.label });
@@ -2693,7 +2693,7 @@ export function App() {
         uname = res.data.userName;
       }
     }
-    if (!uid) {
+    if (!uid || !/^\d+$/.test(String(uid))) {
       // 未授权/已退出：优先打开本地已有收藏夹集合；没有集合则回退到最近同步过的镜像。
       const existing = collections.find((c) => c.kind === 'bookmarks');
       if (existing) {

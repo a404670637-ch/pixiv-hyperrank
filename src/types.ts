@@ -144,6 +144,10 @@ export interface FollowFeedState {
   pendingOffset: number | null;
   pendingHeadTs: number | null;
   pendingHeadPids: number[];
+  /** 上次成功提交时的 includePrivate 值：false→true 时自动做一次完整窗口刷新，避免漏拉私密新作 */
+  lastIncludePrivate?: boolean;
+  /** 断点开始时间（ms）：offset 续跑超过 12 小时则丢弃断点从 0 重跑，避免漏掉暂停期间的新作 */
+  pendingStartedAt?: number;
 }
 
 export interface FollowingMirrorState {
