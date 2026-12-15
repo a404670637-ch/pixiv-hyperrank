@@ -15,6 +15,7 @@ import { broadcast, getSettings, saveSettings } from '../storage/settings';
 import { getValidTokens, PixivAppClient, exchangeAuthCode, refreshAccessToken, AuthRequiredError } from '../net/pixiv-app';
 import { beginOAuth, looksLikeCallback, takeVerifier } from '../auth/oauth';
 import { clearTokens, loadTokens, saveTokens, tokenHint } from '../auth/secure-store';
+import { ensureBookmarkMirror, markBookmarkReadded, markBookmarkRemoved } from '../storage/bookmark-mirror';
 import { extractAuthCode } from '../util/b64';
 
 const OFFSCREEN_URL = 'offscreen.html';
@@ -333,14 +334,34 @@ chrome.webRequest.onBeforeRedirect.addListener(
   { urls: OAUTH_HOSTS },
 );
 
+let lastAuthBackfillAt = 0;
+
 async function pushAuthUpdate(): Promise<AuthState> {
-  const tokens = await loadTokens();
+  let tokens = await loadTokens();
+  // 旧版 token 没存 userId：首次读取时刷新一次换票接口，回填账号信息（失败则保持旧状态）。
+  // 5 分钟冷却，避免断网/5xx 时每次读 auth 都反复打 OAuth 接口。
+  if (tokens && !tokens.userId && Date.now() - lastAuthBackfillAt > 300_000) {
+    lastAuthBackfillAt = Date.now();
+    try {
+      const refreshed = await refreshAccessToken(tokens.refreshToken);
+      refreshed.source = tokens.source;
+      refreshed.userId = refreshed.userId ?? tokens.userId;
+      refreshed.userName = refreshed.userName ?? tokens.userName;
+      refreshed.userAccount = refreshed.userAccount ?? tokens.userAccount;
+      await saveTokens(refreshed);
+      tokens = refreshed;
+    } catch {
+      // 网络/授权失败时不阻塞画廊；等用户重新授权
+    }
+  }
   const auth: AuthState = tokens
     ? {
         authorized: true,
         tokenHint: tokenHint(tokens.refreshToken),
         expiresAt: tokens.expiresAt,
         source: tokens.source,
+        userId: tokens.userId,
+        userName: tokens.userName,
       }
     : { authorized: false, tokenHint: '', expiresAt: 0, source: null };
   broadcast({ type: 'hr:auth-update', auth });
@@ -360,9 +381,17 @@ interface StartOptions {
 
 async function startTask(
   collection: CollectionRef,
-  engine: EngineKind,
+  engineInput: EngineKind,
   opts: StartOptions = {},
 ): Promise<TaskCheckpoint> {
+  let engine = engineInput;
+  if (collection.kind === 'bookmarks') {
+    const tokens = await getValidTokens();
+    if (!tokens.userId) throw new AuthRequiredError('无法获取 Pixiv 账号 ID，请重新授权引擎 B');
+    if (String(collection.id) !== String(tokens.userId)) throw new Error('收藏夹仅支持当前已授权账号');
+    await ensureBookmarkMirror(Number(tokens.userId), tokens.userName);
+    engine = 'app';
+  }
   const key = collectionKeyOf(collection);
   const existing = await getTask(key);
   const now = Date.now();
@@ -396,7 +425,14 @@ async function startTask(
       searchTarget,
       mode: nextMode,
       syncAction: action,
-      phase: action === 'backfill' || action === 'full' ? 'backfill' : 'top',
+      phase:
+        collection.kind === 'bookmarks'
+          ? action === 'full'
+            ? 'full'
+            : 'top'
+          : action === 'backfill' || action === 'full'
+            ? 'backfill'
+            : 'top',
       ...seedFields,
       historyExhausted: false,
       lastHotRefreshAt: 0,
@@ -446,6 +482,7 @@ async function startTask(
       engine,
       searchTarget,
       mode: nextMode,
+      ...(collection.kind === 'bookmarks' ? { syncAction: action } : {}),
       ...seedFields,
       incremental: false,
       status: 'queued',
@@ -455,7 +492,8 @@ async function startTask(
     };
   } else {
     // 已完成的集合：开始新的同步动作
-    const phase: 'top' | 'backfill' = action === 'backfill' ? 'backfill' : 'top';
+    const phase: 'top' | 'backfill' =
+      collection.kind === 'bookmarks' ? 'top' : action === 'backfill' ? 'backfill' : 'top';
     task = {
       ...existing,
       engine,
@@ -475,7 +513,16 @@ async function startTask(
       scanned: 0,
       stored: existing.stored,
       lastTopPid: existing.lastTopPid,
-      message: action === 'top' ? '仅追新…' : action === 'backfill' ? '继续深挖历史…' : '智能同步…',
+      message:
+        collection.kind === 'bookmarks'
+          ? action === 'top'
+            ? '追新收藏夹…'
+            : '同步收藏夹…'
+          : action === 'top'
+            ? '仅追新…'
+            : action === 'backfill'
+              ? '继续深挖历史…'
+              : '智能同步…',
       updatedAt: now,
     };
   }
@@ -574,6 +621,15 @@ chrome.runtime.onMessage.addListener((raw: unknown, sender, sendResponse) => {
           const client = new PixivAppClient(tokens);
           if (msg.bookmarked) await client.bookmarkAdd(msg.illustId);
           else await client.bookmarkDelete(msg.illustId);
+          // 同步本地收藏夹镜像的 removedPids：取消收藏立即隐藏，重新收藏恢复可见。
+          if (tokens.userId) {
+            const uid = Number(tokens.userId);
+            if (Number.isFinite(uid) && uid > 0) {
+              if (msg.bookmarked) await markBookmarkReadded(uid, msg.illustId);
+              else await markBookmarkRemoved(uid, msg.illustId);
+              broadcast({ type: 'hr:bookmark-mirror-update', userId: uid });
+            }
+          }
           return { ok: true };
         })(),
       );

@@ -174,6 +174,13 @@ const seedScript = `(async () => {
       bookmarks:r.bm, views:r.views, tagIds:[0, (k%2===0)?1:2] });
   }
   tx.objectStore('collections').put({ key:'tag:demo', kind:'tag', id:'demo', label:'Demo', count:N+WALN, engines:['web'], updatedAt:nowMs });
+  // 收藏夹镜像集合（与 demo 共用同一份作品数据，验证 scope/分组过滤）
+  sp.put({ key:'bookmarks:777|hot', collectionKey:'bookmarks:777', part:'hot', data:snap, updatedAt:nowMs });
+  sp.put({ key:'bookmarks:777|dict', collectionKey:'bookmarks:777', part:'dict', data:dict, updatedAt:nowMs });
+  sp.put({ key:'bookmarks:777|index', collectionKey:'bookmarks:777', part:'index', data:idx, updatedAt:nowMs });
+  sp.put({ key:'bookmarks:777|meta', collectionKey:'bookmarks:777', part:'meta', count:N, engines:['app'], updatedAt:nowMs });
+  tx.objectStore('wal').add({ collectionKey:'bookmarks:777', data:wal, count:WALN, createdAt:nowMs });
+  tx.objectStore('collections').put({ key:'bookmarks:777', kind:'bookmarks', id:'777', label:'我的收藏夹 (测试)', count:N+WALN, engines:['app'], updatedAt:nowMs - 5000 });
   tx.objectStore('tasks').put({ key:'tag:demo', kind:'tag', id:'demo', label:'Demo', engine:'app', status:'paused', stage:'listing',
     cursorDate:'2018-01-01', offset:0, scanned:0, stored:N+WALN, lastTopPid:0, startedAt:nowMs, updatedAt:nowMs,
     message:'已达集合上限 300,000 条（库内 550）', pauseReason:'limit_reached' });
@@ -202,6 +209,26 @@ const seedScript = `(async () => {
     updatedAt: nowMs,
   });
   await new Promise((res, rej) => { mtx.oncomplete = res; mtx.onerror = () => rej(mtx.error); });
+  const bmtx = db.transaction('meta', 'readwrite');
+  bmtx.objectStore('meta').put({
+    key: 'bookmarkMirrors',
+    value: { version: 1, byUser: { '777': {
+      userId: 777, userName: '测试', includePrivate: true,
+      publicStream: { cursor: null, exhausted: false, headAnchorPids: [] },
+      privateStream: { cursor: null, exhausted: false, headAnchorPids: [] },
+      privatePids: [900001, 900003, 900005], removedPids: [900004],
+      lastTopSyncedAt: nowMs, lastFullReconciledAt: 0,
+    } } },
+    updatedAt: nowMs,
+  });
+  bmtx.objectStore('meta').put({
+    key: 'bookmarkGroups',
+    value: { version: 1, byUser: { '777': [
+      { id: 'g1', name: '背景', pids: [900000, 900001, 900002], createdAt: nowMs, updatedAt: nowMs },
+    ] } },
+    updatedAt: nowMs,
+  });
+  await new Promise((res, rej) => { bmtx.oncomplete = res; bmtx.onerror = () => rej(bmtx.error); });
   const vtx = db.transaction('view_history', 'readwrite');
   vtx.objectStore('view_history').put({ pid: 900000, viewedAt: nowMs - 5 * 60_000, viewCount: 3, sourceCollectionKey: 'tag:demo' });
   vtx.objectStore('view_history').put({ pid: 900001, viewedAt: nowMs - 26 * 3600_000, viewCount: 1, sourceCollectionKey: 'tag:demo' });
@@ -396,6 +423,80 @@ try {
   console.log('[feat2]', feat2.result.value);
   const feat2Parsed = JSON.parse(feat2.result.value);
 
+  // ------------------------------------------------------------------ 功能 3：收藏夹镜像 + 分组 + scope
+  const feat3 = await page.send('Runtime.evaluate', {
+    expression: `(async () => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const hit = () => { const el = document.querySelector('.statsbar .stat.accent b'); return el ? Number(el.textContent.replace(/[^0-9]/g, '')) : -1; };
+      const res = {};
+      const coll = [...document.querySelectorAll('.coll')].find((x) => x.textContent.includes('我的收藏夹'));
+      res.collFound = !!coll;
+      coll?.click();
+      await sleep(1300);
+      res.barVisible = !!document.querySelector('.bookmark-bar');
+      res.barText = document.querySelector('.bookmark-bar')?.innerText.slice(0, 180) ?? '';
+      res.groupsVisible = !!document.querySelector('.bookmark-groups');
+      res.hitsAll = hit();
+      const visChip = (text) => [...document.querySelectorAll('.bookmark-bar .seg button')].find((b) => b.textContent.trim() === text);
+      const grpChip = (text) => [...document.querySelectorAll('.bookmark-groups .seg button')].find((b) => b.textContent.includes(text));
+      visChip('公开')?.click(); await sleep(600); res.hitsPublic = hit();
+      visChip('私密')?.click(); await sleep(600); res.hitsPrivate = hit();
+      visChip('全部')?.click(); await sleep(500);
+      const grp = grpChip('背景');
+      res.grpFound = !!grp;
+      grp?.click(); await sleep(600); res.hitsGroup = hit();
+      visChip('私密')?.click(); await sleep(600); res.hitsGroupPrivate = hit();
+      visChip('全部')?.click(); await sleep(500);
+      grpChip('未分组')?.click(); await sleep(600); res.hitsUngrouped = hit();
+      grpChip('全部收藏')?.click(); await sleep(500);
+      // 管理分组：新建
+      [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === '管理分组')?.click();
+      await sleep(400);
+      let gm = [...document.querySelectorAll('.modal')].find((m) => m.querySelector('h3')?.textContent === '收藏分组');
+      res.groupModal = !!gm;
+      res.groupListed = gm ? gm.innerText.includes('背景') : false;
+      const gi = gm ? gm.querySelector('input.input') : null;
+      if (gi) { gi.value = '测试分组'; gi.dispatchEvent(new Event('input', { bubbles: true })); }
+      await sleep(120);
+      gm ? [...gm.querySelectorAll('button')].find((b) => b.textContent.includes('创建分组'))?.click() : null;
+      await sleep(500);
+      gm = [...document.querySelectorAll('.modal')].find((m) => m.querySelector('h3')?.textContent === '收藏分组');
+      res.groupCreated = gm ? gm.innerText.includes('测试分组') : false;
+      gm ? [...gm.querySelectorAll('button')].find((b) => b.textContent.trim() === '关闭')?.click() : null;
+      await sleep(300);
+      // 详情 → 分组 picker
+      document.querySelector('.card')?.click();
+      await sleep(500);
+      const detail = document.querySelector('.detail');
+      res.detailOpen = !!detail;
+      const gbtn = detail ? [...detail.querySelectorAll('button')].find((b) => b.textContent.includes('分组')) : null;
+      res.groupBtn = !!gbtn;
+      gbtn?.click(); await sleep(400);
+      const picker = [...document.querySelectorAll('.modal')].find((m) => m.querySelector('h3')?.textContent === '把作品加入分组');
+      res.pickerOpen = !!picker;
+      picker ? [...picker.querySelectorAll('button')].find((b) => b.textContent.trim() === '关闭')?.click() : null;
+      await sleep(300);
+      document.querySelector('.detail .actions .ghost')?.click();
+      await sleep(300);
+      // 批量分组
+      [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === '批量分组')?.click();
+      await sleep(300);
+      res.batchbar = !!document.querySelector('.batchbar');
+      document.querySelector('.card')?.click();
+      await sleep(300);
+      res.batchText = document.querySelector('.batchbar')?.innerText ?? '';
+      [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === '退出批量')?.click();
+      await sleep(200);
+      res.batchGone = !document.querySelector('.batchbar');
+      res.finalHits = hit();
+      return JSON.stringify(res);
+    })()`,
+    awaitPromise: true,
+    returnByValue: true,
+  });
+  console.log('[feat3]', feat3.result.value);
+  const feat3Parsed = JSON.parse(feat3.result.value);
+
   const stats = await page.send('Runtime.evaluate', {
     expression: `JSON.stringify({ cards: document.querySelectorAll('.card').length, img: document.querySelectorAll('.card img').length })`,
     returnByValue: true,
@@ -453,6 +554,25 @@ try {
     feat2Parsed.presetSaved &&
     feat2Parsed.presetCountAfter === 3 &&
     feat2Parsed.finalHits === 275 &&
+    feat3Parsed.collFound &&
+    feat3Parsed.barVisible &&
+    feat3Parsed.groupsVisible &&
+    feat3Parsed.hitsAll === 275 &&
+    feat3Parsed.hitsPublic === 272 &&
+    feat3Parsed.hitsPrivate === 3 &&
+    feat3Parsed.grpFound &&
+    feat3Parsed.hitsGroup === 1 &&
+    feat3Parsed.hitsGroupPrivate === 1 &&
+    feat3Parsed.hitsUngrouped === 274 &&
+    feat3Parsed.groupModal &&
+    feat3Parsed.groupListed &&
+    feat3Parsed.groupCreated &&
+    feat3Parsed.detailOpen &&
+    feat3Parsed.groupBtn &&
+    feat3Parsed.pickerOpen &&
+    feat3Parsed.batchbar &&
+    String(feat3Parsed.batchText).includes('已选 1') &&
+    feat3Parsed.batchGone &&
     errs.length === 0;
   console.log('[wal-visible]', walVisible, '| [history]', parsed.hasHistory, parsed.historyCards, '| [mute]', parsed.hasMute, parsed.mutedHits);
   console.log(ok ? '\nUI 冒烟通过' : '\nUI 冒烟失败');

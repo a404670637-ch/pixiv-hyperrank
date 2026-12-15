@@ -23,6 +23,10 @@ export interface QueryFilter {
   blockedUserIds?: Set<number>;
   /** 全局标签屏蔽的行位图（由 Worker 缓存，查询期只做按位检查） */
   globalExcludeBits?: Uint32Array;
+  /** 收藏夹视图 scope：只放行置 1 的行（null/undefined 表示不限） */
+  scopeAllowedBits?: Uint32Array;
+  /** 收藏夹视图 scope：跳过置 1 的行（removed/private/已分组等） */
+  scopeExcludedBits?: Uint32Array;
   sortMode: SortMode;
   maxPerArtist?: number;
   bayesianPriorC?: number;
@@ -486,40 +490,75 @@ export class ColumnarEngine {
     const singleOnly = !!filter.singlePageOnly;
     const blockedUsers = filter.blockedUserIds && filter.blockedUserIds.size > 0 ? filter.blockedUserIds : null;
     const globalExclude = filter.globalExcludeBits && filter.globalExcludeBits.length > 0 ? filter.globalExcludeBits : null;
+    const scopeAllowed = filter.scopeAllowedBits && filter.scopeAllowedBits.length > 0 ? filter.scopeAllowedBits : null;
+    const scopeExcluded = filter.scopeExcludedBits && filter.scopeExcludedBits.length > 0 ? filter.scopeExcludedBits : null;
 
-    // 4. 紧凑循环过滤（无对象分配）
+    // 4. 紧凑循环过滤（无对象分配）；无 scope 时走无额外分支的快路径
     let matchCount = 0;
     let matchedUnenriched = 0;
-    for (let r = 0; r < n; r++) {
-      if (hasInclude && (this.includeBits[r >>> 5] & (1 << (r & 31))) === 0) continue;
-      if (hasExclude && (this.excludeBits[r >>> 5] & (1 << (r & 31))) !== 0) continue;
-      if (globalExclude) {
-        const word = r >>> 5;
-        if (word < globalExclude.length && (globalExclude[word] & (1 << (r & 31))) !== 0) continue;
+    if (!scopeAllowed && !scopeExcluded) {
+      for (let r = 0; r < n; r++) {
+        if (hasInclude && (this.includeBits[r >>> 5] & (1 << (r & 31))) === 0) continue;
+        if (hasExclude && (this.excludeBits[r >>> 5] & (1 << (r & 31))) !== 0) continue;
+        if (globalExclude) {
+          const word = r >>> 5;
+          if (word < globalExclude.length && (globalExclude[word] & (1 << (r & 31))) !== 0) continue;
+        }
+
+        const f = this.flags[r];
+        if ((f & forbiddenMask) !== 0) continue;
+        if ((f & requireMask) !== requireMask) continue;
+        if (minBm > 0 && (f & WorkFlags.STATS_UNENRICHED) !== 0) continue;
+        if (this.bookmarks[r] < minBm) continue;
+
+        const ts = this.createdAt[r];
+        if (ts < dStart || ts > dEnd) continue;
+
+        const w = this.width[r];
+        const h = this.height[r];
+        if (w < minW || h < minH) continue;
+        if (orient === 'landscape' && w <= h) continue;
+        if (orient === 'portrait' && h <= w) continue;
+        if (orient === 'square' && Math.abs(w - h) > Math.max(w, h) * 0.08) continue;
+
+        if (singleOnly && this.pageCount[r] > 1) continue;
+        if (blockedUsers && blockedUsers.has(this.userIds[r])) continue;
+
+        this.matchBuf[matchCount++] = r;
+        if ((f & WorkFlags.STATS_UNENRICHED) !== 0) matchedUnenriched++;
       }
+    } else {
+      for (let r = 0; r < n; r++) {
+        const word = r >>> 5;
+        const bit = 1 << (r & 31);
+        if (scopeAllowed && (word >= scopeAllowed.length || (scopeAllowed[word] & bit) === 0)) continue;
+        if (scopeExcluded && word < scopeExcluded.length && (scopeExcluded[word] & bit) !== 0) continue;
+        if (hasInclude && (this.includeBits[word] & bit) === 0) continue;
+        if (hasExclude && (this.excludeBits[word] & bit) !== 0) continue;
+        if (globalExclude && word < globalExclude.length && (globalExclude[word] & bit) !== 0) continue;
 
-      const f = this.flags[r];
-      if ((f & forbiddenMask) !== 0) continue;
-      if ((f & requireMask) !== requireMask) continue;
-      // 收藏数未补全的行不参与“最低收藏数”筛选（未知不等于 0）
-      if (minBm > 0 && (f & WorkFlags.STATS_UNENRICHED) !== 0) continue;
-      if (this.bookmarks[r] < minBm) continue;
+        const f = this.flags[r];
+        if ((f & forbiddenMask) !== 0) continue;
+        if ((f & requireMask) !== requireMask) continue;
+        if (minBm > 0 && (f & WorkFlags.STATS_UNENRICHED) !== 0) continue;
+        if (this.bookmarks[r] < minBm) continue;
 
-      const ts = this.createdAt[r];
-      if (ts < dStart || ts > dEnd) continue;
+        const ts = this.createdAt[r];
+        if (ts < dStart || ts > dEnd) continue;
 
-      const w = this.width[r];
-      const h = this.height[r];
-      if (w < minW || h < minH) continue;
-      if (orient === 'landscape' && w <= h) continue;
-      if (orient === 'portrait' && h <= w) continue;
-      if (orient === 'square' && Math.abs(w - h) > Math.max(w, h) * 0.08) continue;
+        const w = this.width[r];
+        const h = this.height[r];
+        if (w < minW || h < minH) continue;
+        if (orient === 'landscape' && w <= h) continue;
+        if (orient === 'portrait' && h <= w) continue;
+        if (orient === 'square' && Math.abs(w - h) > Math.max(w, h) * 0.08) continue;
 
-      if (singleOnly && this.pageCount[r] > 1) continue;
-      if (blockedUsers && blockedUsers.has(this.userIds[r])) continue;
+        if (singleOnly && this.pageCount[r] > 1) continue;
+        if (blockedUsers && blockedUsers.has(this.userIds[r])) continue;
 
-      this.matchBuf[matchCount++] = r;
-      if ((f & WorkFlags.STATS_UNENRICHED) !== 0) matchedUnenriched++;
+        this.matchBuf[matchCount++] = r;
+        if ((f & WorkFlags.STATS_UNENRICHED) !== 0) matchedUnenriched++;
+      }
     }
 
     // 5. 决定排序键（非负 Float32 按位直接复用 Uint32 基数排序）

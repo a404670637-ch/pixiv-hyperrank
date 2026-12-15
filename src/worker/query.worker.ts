@@ -3,7 +3,7 @@
 
 import { ColumnarEngine } from './columnar-engine';
 import { TagIndex } from './tag-index';
-import { computeFlags, emptyMuteRules, type GalleryFilter, type MuteRules, type WorkRecord } from '../types';
+import { computeFlags, emptyMuteRules, type BookmarkScope, type GalleryFilter, type MuteRules, type WorkRecord } from '../types';
 import { tagMatchesMuteRule, workMutedByTagRules } from './mute-match';
 import { decodeWalChunk } from './wal';
 
@@ -19,7 +19,10 @@ export type WorkerOp =
   | { id: number; op: 'clear' }
   | { id: number; op: 'boundary' }
   | { id: number; op: 'setMuteRules'; rules: MuteRules }
-  | { id: number; op: 'fuzzyTags'; query: string; limit?: number };
+  | { id: number; op: 'fuzzyTags'; query: string; limit?: number }
+  | { id: number; op: 'setBookmarkScope'; scope: BookmarkScope | null }
+  | { id: number; op: 'hasPids'; ids: number[] }
+  | { id: number; op: 'allPids' };
 
 export interface WorkerStats {
   count: number;
@@ -37,6 +40,43 @@ let muteRules: MuteRules = emptyMuteRules();
 let mutedTagBits = new Uint32Array(0);
 let mutedUserIds = new Set<number>();
 let mutedTagCount = 0;
+/** 收藏夹视图 scope（只在查询期从 PID 列表转成行位图，不改快照格式） */
+let bookmarkScope: BookmarkScope | null = null;
+
+function bookmarkScopeBits(): { allowed?: Uint32Array; excluded?: Uint32Array } {
+  const s = bookmarkScope;
+  if (!s) return {};
+  const words = (engine.capacity + 31) >>> 5;
+  const allowed = s.visibility === 'private' || s.groupMode === 'group' ? new Uint32Array(words) : undefined;
+  const excluded = new Uint32Array(words);
+  const setBit = (bits: Uint32Array, r: number) => {
+    bits[r >>> 5] |= 1 << (r & 31);
+  };
+  const eachRow = (pids: number[] | undefined, fn: (r: number) => void) => {
+    if (!pids) return;
+    for (const p of pids) {
+      const r = engine.rowOf(p);
+      if (r !== undefined) fn(r);
+    }
+  };
+  eachRow(s.removedPids, (r) => setBit(excluded, r));
+  if (s.visibility === 'public') eachRow(s.privatePids, (r) => setBit(excluded, r));
+  if (s.groupMode === 'ungrouped') eachRow(s.allGroupedPids, (r) => setBit(excluded, r));
+  if (allowed) {
+    if (s.visibility === 'private' && s.groupMode === 'group') {
+      const groupRows = new Set<number>();
+      eachRow(s.groupPids, (r) => groupRows.add(r));
+      eachRow(s.privatePids, (r) => {
+        if (groupRows.has(r)) setBit(allowed, r);
+      });
+    } else if (s.visibility === 'private') {
+      eachRow(s.privatePids, (r) => setBit(allowed, r));
+    } else if (s.groupMode === 'group') {
+      eachRow(s.groupPids, (r) => setBit(allowed, r));
+    }
+  }
+  return { allowed, excluded };
+}
 
 function ensureMuteBits(): void {
   const words = (engine.capacity + 31) >>> 5;
@@ -195,6 +235,7 @@ function handle(req: WorkerOp): { result: unknown; transfer?: Transferable[] } {
       if (muteRules.enabled) {
         for (const u of mutedUserIds) blockedUserIds.add(u);
       }
+      const scopeBits = bookmarkScopeBits();
       const result = engine.query(
         {
           hideAI: f.hideAI,
@@ -214,6 +255,8 @@ function handle(req: WorkerOp): { result: unknown; transfer?: Transferable[] } {
           excludeTagGroups: f.excludeTagGroups,
           blockedUserIds,
           globalExcludeBits: muteRules.enabled && muteRules.tags.length > 0 ? mutedTagBits : undefined,
+          scopeAllowedBits: scopeBits.allowed,
+          scopeExcludedBits: scopeBits.excluded,
           sortMode: f.sortMode,
           maxPerArtist: f.maxPerArtist,
         },
@@ -308,6 +351,18 @@ function handle(req: WorkerOp): { result: unknown; transfer?: Transferable[] } {
           topPids: top.map((t) => t.id),
         },
       };
+    }
+    case 'setBookmarkScope': {
+      bookmarkScope = req.scope;
+      return { result: { set: !!bookmarkScope } };
+    }
+    case 'hasPids': {
+      return { result: req.ids.map((id) => engine.rowOf(id) !== undefined) };
+    }
+    case 'allPids': {
+      const copy = new Uint32Array(engine.count);
+      copy.set(engine.ids.subarray(0, engine.count));
+      return { result: copy, transfer: [copy.buffer] };
     }
     default:
       throw new Error(`unknown op ${(req as { op: string }).op}`);

@@ -33,7 +33,7 @@ export interface EngineContext {
   signal: AbortSignal;
   /** 持久化 + 广播进度 */
   report(patch: Partial<Pick<TaskCheckpoint,
-    'stage' | 'cursorDate' | 'offset' | 'scanned' | 'stored' | 'lastTopPid' | 'phaseIndex' | 'phase' | 'message'>>): Promise<void>;
+    'stage' | 'cursorDate' | 'offset' | 'scanned' | 'stored' | 'lastTopPid' | 'phaseIndex' | 'phase' | 'message' | 'activeStream' | 'streamCursor'>>): Promise<void>;
   /** 规范化后的记录入库（worker + IndexedDB） */
   ingest(works: WorkRecord[]): Promise<number>;
   /** 暂停/取消检查：命中即抛 TaskAbortError */
@@ -46,6 +46,10 @@ export interface EngineContext {
   maxRequests: number;
   /** 本轮已发出的请求数 */
   requestsUsed(): number;
+  /** 收藏夹镜像：批量查询 PID 是否已在本地引擎（追新停止条件） */
+  hasPids(ids: number[]): Promise<boolean[]>;
+  /** 收藏夹镜像：完整对账时取本地全部 PID */
+  allPids(): Promise<Uint32Array>;
 }
 
 export interface EngineResult {

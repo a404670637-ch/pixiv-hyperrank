@@ -1,7 +1,7 @@
 // 主线程侧的 Worker RPC 封装。所有 op 都有类型约束，失败会抛错。
 
 import type { WorkerOp, WorkerStats } from './query.worker';
-import type { GalleryFilter, MuteRules, QueryResultLite, WorkRecord } from '../types';
+import type { BookmarkScope, GalleryFilter, MuteRules, QueryResultLite, WorkRecord } from '../types';
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 type Op = DistributiveOmit<WorkerOp, 'id'>;
@@ -76,6 +76,18 @@ export class QueryWorkerClient {
 
   setMuteRules(rules: MuteRules): Promise<{ mutedTags: number; mutedUsers: number }> {
     return this.call({ op: 'setMuteRules', rules });
+  }
+
+  setBookmarkScope(scope: BookmarkScope | null): Promise<{ set: boolean }> {
+    return this.call({ op: 'setBookmarkScope', scope });
+  }
+
+  hasPids(ids: number[]): Promise<boolean[]> {
+    return this.call({ op: 'hasPids', ids });
+  }
+
+  allPids(): Promise<Uint32Array> {
+    return this.call({ op: 'allPids' });
   }
 
   export(includeIndex = true): Promise<ExportPayload> {

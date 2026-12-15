@@ -34,11 +34,17 @@ import {
 import {
   DEFAULT_FILTER,
   DEFAULT_SETTINGS,
+  bookmarkCollectionKey,
   collectionKeyOf,
   emptyMuteRules,
   normalizeSearchQuery,
   type SearchTarget,
   type AuthState,
+  type BookmarkGroup,
+  type BookmarkGroupMode,
+  type BookmarkMirrorState,
+  type BookmarkScope,
+  type BookmarkVisibility,
   type CollectionKind,
   type CollectionMeta,
   type CollectionRef,
@@ -53,6 +59,18 @@ import {
   type TaskCheckpoint,
   type WorkColdRow,
 } from '../types';
+import {
+  allGroupedPids,
+  createBookmarkGroup,
+  deleteBookmarkGroup,
+  ensureBookmarkMirror,
+  getBookmarkMirror,
+  loadBookmarkGroups,
+  loadBookmarkMirrors,
+  renameBookmarkGroup,
+  saveBookmarkMirror,
+  setBookmarkGroupMembership,
+} from '../storage/bookmark-mirror';
 import { useVirtualGrid } from './use-virtual-grid';
 import { estimateEngineASec, estimateEngineBSec, fmtEta } from './estimate';
 import {
@@ -155,6 +173,21 @@ export function App() {
   const [muteTagInput, setMuteTagInput] = useState('');
   const [muteTagMode, setMuteTagMode] = useState<MuteTagMatchMode>('exact');
   const [muteUserInput, setMuteUserInput] = useState('');
+  const [bookmarkMirror, setBookmarkMirrorState] = useState<BookmarkMirrorState | null>(null);
+  const bookmarkMirrorRef = useRef<BookmarkMirrorState | null>(null);
+  const [bookmarkVis, setBookmarkVisState] = useState<BookmarkVisibility>('all');
+  const bookmarkVisRef = useRef<BookmarkVisibility>('all');
+  const [bookmarkGroupMode, setBookmarkGroupModeState] = useState<BookmarkGroupMode>('all');
+  const bookmarkGroupModeRef = useRef<BookmarkGroupMode>('all');
+  const [bookmarkGroupId, setBookmarkGroupIdState] = useState<string | null>(null);
+  const bookmarkGroupIdRef = useRef<string | null>(null);
+  const [bookmarkGroups, setBookmarkGroupsState] = useState<BookmarkGroup[]>([]);
+  const bookmarkGroupsRef = useRef<BookmarkGroup[]>([]);
+  const [showGroups, setShowGroups] = useState(false);
+  const [groupName, setGroupName] = useState('');
+  const [groupPickerPid, setGroupPickerPid] = useState<number | null>(null);
+  const [batchMode, setBatchMode] = useState(false);
+  const [batchSelected, setBatchSelected] = useState<Set<number>>(new Set());
   const [searchHistory, setSearchHistory] = useState<SearchHistoryItem[]>([]);
   const [showPresets, setShowPresets] = useState(false);
   const [presetName, setPresetName] = useState('');
@@ -203,7 +236,9 @@ export function App() {
       if (!w || !key) return;
       try {
         const started = performance.now();
-        const res = await w.query({ ...f, blockedUserIds: blockedRef.current });
+        // 收藏夹视图里，“隐藏已收藏”会自动忽略，避免套用逛新图预设时瞬间清空。
+        const eff = key.startsWith('bookmarks:') && f.hideBookmarked ? { ...f, hideBookmarked: false } : f;
+        const res = await w.query({ ...eff, blockedUserIds: blockedRef.current });
         setResult(res);
         setQueryMs(res.elapsedMs);
         setSelectedIndex(null);
@@ -245,6 +280,9 @@ export function App() {
       });
       // 快照装载/WAL 回放完成后，把全局屏蔽规则交给 Worker 重建位图；之后再查询
       await w.setMuteRules(muteRulesRef.current);
+      // 收藏夹视图：从 meta 侧表恢复镜像/分组，并把 scope 位图交给 Worker
+      await loadBookmarkMetaFor(key);
+      await applyBookmarkScope();
       setStats(st);
       coldCache.current.clear();
       setCacheVersion((v) => v + 1);
@@ -445,6 +483,8 @@ export function App() {
         void refreshCollections();
       } else if (msg.type === 'hr:auth-update' && msg.auth) {
         setAuth(msg.auth);
+      } else if (msg.type === 'hr:bookmark-mirror-update') {
+        if (activeKeyRef.current?.startsWith('bookmarks:')) void refreshBookmarkView();
       } else if (msg.type === 'hr:oauth-status') {
         setOauthMsg(msg.status?.message ?? '');
       } else if (msg.type === 'hr:toast') {
@@ -612,6 +652,11 @@ export function App() {
     await workerRef.current?.setBookmarked([row.id], next);
     setCacheVersion((v) => v + 1);
     showToast('info', next ? '已收藏' : '已取消收藏');
+    // 收藏夹视图：后台会更新 mirror.removedPids，这里立刻重建 scope 让卡片即时隐藏/恢复。
+    if (activeKeyRef.current?.startsWith('bookmarks:')) {
+      await loadBookmarkMetaFor(activeKeyRef.current);
+      await applyBookmarkScope();
+    }
     void runQuery(filter);
   }
 
@@ -696,6 +741,13 @@ export function App() {
 
   const activeMeta = collections.find((c) => c.key === activeKey) ?? null;
   const taskRunning = task?.status === 'running' || task?.status === 'queued';
+  const isBookmarkView = activeRef?.kind === 'bookmarks' || (activeKey?.startsWith('bookmarks:') ?? false);
+  const bookmarkCollection = collections.find((c) => c.kind === 'bookmarks') ?? null;
+  const bookmarkPrivate = bookmarkMirror?.privatePids.length ?? 0;
+  const bookmarkRemoved = bookmarkMirror?.removedPids.length ?? 0;
+  // 有效条数 = 集合总数 - 已取消收藏；公开 = 有效 - 私密（均只用于状态条估算）
+  const bookmarkTotal = Math.max(0, (activeMeta?.count ?? stats?.count ?? 0) - bookmarkRemoved);
+  const bookmarkPublic = Math.max(0, bookmarkTotal - bookmarkPrivate);
 
   // ------------------------------------------------------------------ render
   return (
@@ -709,7 +761,9 @@ export function App() {
 
         <div class="pill">
           <span class="dot" style={activeRef ? 'background:#38c6ff' : ''} />
-          {activeRef ? `${activeRef.kind === 'tag' ? 'Tag' : '画师'} · ${activeRef.label}` : '未选择集合'}
+          {activeRef
+            ? `${activeRef.kind === 'tag' ? 'Tag' : activeRef.kind === 'artist' ? '画师' : '收藏夹'} · ${activeRef.label}`
+            : '未选择集合'}
         </div>
 
         <div class="top-spacer" />
@@ -750,7 +804,7 @@ export function App() {
                       void loadCollection(c.key);
                     }}
                   >
-                    <div class="ico">{c.kind === 'tag' ? '#' : '👤'}</div>
+                    <div class="ico">{c.kind === 'tag' ? '#' : c.kind === 'artist' ? '👤' : '⭐'}</div>
                     <div class="meta">
                       <div class="label">{c.label}</div>
                       <div class="sub">
@@ -771,7 +825,10 @@ export function App() {
                 ))
               )}
             </div>
-            <button class="btn sm ghost" style="margin-top:8px;width:100%" onClick={() => setShowHistory(true)}>
+            <button class="btn sm ghost" style="margin-top:8px;width:100%" onClick={() => void openBookmarks()}>
+              ⭐ 我的收藏夹{bookmarkCollection ? `（${fmtNum(bookmarkCollection.count)}）` : ''}
+            </button>
+            <button class="btn sm ghost" style="width:100%" onClick={() => setShowHistory(true)}>
               🕘 浏览历史（保留 1 年）
             </button>
             <button class="btn sm ghost" style="width:100%" onClick={() => setShowMute(true)}>
@@ -1224,6 +1281,125 @@ export function App() {
         </aside>
 
         <main class="main">
+          {isBookmarkView ? (
+            <>
+              <div class="bookmark-bar">
+                <div class="bookmark-title">
+                  <b>⭐ 我的收藏夹</b>
+                  <span class="bookmark-meta">
+                    {fmtNum(bookmarkTotal)} 条（公开 {fmtNum(bookmarkPublic)} / 私密 {fmtNum(bookmarkPrivate)}）
+                    {bookmarkRemoved > 0 ? ` · 已取消收藏 ${fmtNum(bookmarkRemoved)}` : ''}
+                    {bookmarkMirror?.lastTopSyncedAt
+                      ? ` · 上次同步 ${fmtRelative(bookmarkMirror.lastTopSyncedAt * 1000)}`
+                      : ' · 尚未同步'}
+                  </span>
+                </div>
+                <div class="seg mute-tabs" role="group" aria-label="收藏可见性">
+                  <button class={bookmarkVis === 'all' ? 'on' : ''} onClick={() => changeBookmarkVis('all')}>全部</button>
+                  <button class={bookmarkVis === 'public' ? 'on' : ''} onClick={() => changeBookmarkVis('public')}>公开</button>
+                  {bookmarkMirror?.includePrivate !== false ? (
+                    <button class={bookmarkVis === 'private' ? 'on' : ''} onClick={() => changeBookmarkVis('private')}>私密</button>
+                  ) : null}
+                </div>
+                <div class="field bookmark-toggle" style="flex:0 0 auto">
+                  <span>包含私密</span>
+                  <span
+                    class={`switch ${bookmarkMirror?.includePrivate !== false ? 'on' : ''}`}
+                    onClick={() => void toggleIncludePrivate()}
+                    title="关闭后下次同步不再拉取私密收藏；已入库私密作品仍保留"
+                  />
+                </div>
+                <div class="top-spacer" />
+                {taskRunning ? (
+                  <>
+                    <button class="btn sm" onClick={() => void control('pause')}>暂停</button>
+                    <button class="btn sm danger" onClick={() => void control('cancel')}>取消</button>
+                  </>
+                ) : task && (task.status === 'paused' || task.status === 'error' || task.status === 'cancelled') ? (
+                  <button class="btn sm" onClick={() => void control('resume')}>继续</button>
+                ) : null}
+                {auth.authorized ? (
+                  <>
+                    <button class="btn sm primary" onClick={() => void syncBookmarks('smart')} disabled={taskRunning}>同步收藏夹</button>
+                    <button class="btn sm" onClick={() => void syncBookmarks('top')} disabled={taskRunning}>仅追新</button>
+                    <button class="btn sm" onClick={() => void syncBookmarks('full')} disabled={taskRunning}>完整对账</button>
+                  </>
+                ) : (
+                  <button class="btn sm primary" onClick={() => setShowAuth(true)}>去授权引擎 B</button>
+                )}
+              </div>
+              {bookmarkMirror ? (
+                <div class="bookmark-groups">
+                  <div class="seg mute-tabs" role="group" aria-label="收藏分组">
+                    <button class={bookmarkGroupMode === 'all' ? 'on' : ''} onClick={() => changeBookmarkGroup('all', null)}>全部收藏</button>
+                    <button class={bookmarkGroupMode === 'ungrouped' ? 'on' : ''} onClick={() => changeBookmarkGroup('ungrouped', null)}>未分组</button>
+                    {bookmarkGroups.map((g) => (
+                      <button
+                        key={g.id}
+                        class={bookmarkGroupMode === 'group' && bookmarkGroupId === g.id ? 'on' : ''}
+                        onClick={() => changeBookmarkGroup('group', g.id)}
+                        title={`${g.name}：${g.pids.length} 件`}
+                      >
+                        {g.name} ({g.pids.length})
+                      </button>
+                    ))}
+                  </div>
+                  <div class="top-spacer" />
+                  <button class="btn sm ghost" onClick={() => setShowGroups(true)}>＋ 新建分组</button>
+                  <button class="btn sm ghost" onClick={() => setShowGroups(true)}>管理分组</button>
+                  <button
+                    class={`btn sm ${batchMode ? 'primary' : 'ghost'}`}
+                    onClick={() => {
+                      setBatchMode((v) => !v);
+                      setBatchSelected(new Set());
+                    }}
+                    title="开启后点击卡片勾选多张，批量加入分组"
+                  >
+                    批量分组
+                  </button>
+                </div>
+              ) : null}
+              {batchMode ? (
+                <div class="batchbar">
+                  <span>
+                    批量分组：已选 <b>{batchSelected.size}</b> 件
+                  </span>
+                  <select
+                    class="select"
+                    style="width:auto;min-width:150px"
+                    value=""
+                    onChange={(e) => {
+                      const gid = (e.target as HTMLSelectElement).value;
+                      (e.target as HTMLSelectElement).value = '';
+                      if (gid) void batchAssign(gid);
+                    }}
+                  >
+                    <option value="">加入分组…</option>
+                    {bookmarkGroups.map((g) => (
+                      <option value={g.id}>{g.name}</option>
+                    ))}
+                  </select>
+                  {bookmarkGroupMode === 'group' && bookmarkGroupId ? (
+                    <button class="btn sm" onClick={() => void batchRemoveCurrent()}>移出当前分组</button>
+                  ) : null}
+                  <button
+                    class="btn sm ghost"
+                    onClick={() => {
+                      setBatchMode(false);
+                      setBatchSelected(new Set());
+                    }}
+                  >
+                    退出批量
+                  </button>
+                </div>
+              ) : null}
+              {isBookmarkView && filter.hideBookmarked ? (
+                <div class="note" style="margin:8px 16px 0">
+                  收藏夹内自动忽略「隐藏已收藏」开关，避免套用逛新图预设时清空画面。
+                </div>
+              ) : null}
+            </>
+          ) : null}
           <div class="statsbar">
             <span class="stat accent">
               <b>{fmtNum(result?.ids.length ?? 0)}</b>
@@ -1298,6 +1474,11 @@ export function App() {
                 containerRef={gridRef}
                 onVisible={(start, end) => void ensureRows(start, end)}
                 onOpen={(index) => {
+                  if (isBookmarkView && batchMode && result) {
+                    const pid = result.ids[index];
+                    if (pid) toggleBatchPid(pid);
+                    return;
+                  }
                   setSelectedIndex(index);
                   void ensureRows(index, index + 1);
                 }}
@@ -1482,6 +1663,7 @@ export function App() {
           onClose={() => setSelectedIndex(null)}
           onBookmark={() => void toggleBookmark(selectedRow)}
           onBlock={() => void blockArtist(selectedRow)}
+          onGroup={isBookmarkView && bookmarkMirror ? () => setGroupPickerPid(selectedRow.id) : undefined}
           unenriched={selectedRow ? !!result?.unenrichedIds?.includes(selectedRow.id) : false}
         />
       ) : null}
@@ -1562,6 +1744,89 @@ export function App() {
             <div style="color:var(--muted);font-size:12px;min-height:18px">{oauthMsg}</div>
             <div style="color:var(--dim);font-size:11.5px">
               当前状态：{auth.authorized ? `已授权（…${auth.tokenHint}，${auth.source === 'manual' ? '手动' : 'OAuth'}）` : '未授权'}
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {showGroups ? (
+        <div class="mask" onClick={(e) => e.target === e.currentTarget && setShowGroups(false)}>
+          <div class="modal" style="width:min(520px,92vw)">
+            <h3>收藏分组</h3>
+            <p>分组只保存本地显式 PID 列表（同一作品可属于多个分组），不修改 Pixiv 官方收藏标签；换电脑前可用导出功能备份。</p>
+            <div class="row">
+              <input
+                class="input grow"
+                placeholder="新分组名称，例如：背景参考"
+                value={groupName}
+                onInput={(e) => setGroupName((e.target as HTMLInputElement).value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void addBookmarkGroup();
+                }}
+              />
+              <button class="btn primary" onClick={() => void addBookmarkGroup()}>创建分组</button>
+            </div>
+            <div class="preset-list">
+              {bookmarkGroups.length === 0 ? (
+                <div class="mute-empty">还没有分组，先创建一个吧。</div>
+              ) : (
+                bookmarkGroups.map((g) => (
+                  <div class="preset-item" key={g.id}>
+                    <div class="preset-main">
+                      <b>{g.name}</b>
+                      <div class="preset-meta">{g.pids.length} 件作品</div>
+                    </div>
+                    <div class="preset-actions">
+                      <button
+                        class="btn sm"
+                        onClick={() => {
+                          setShowGroups(false);
+                          changeBookmarkGroup('group', g.id);
+                        }}
+                      >
+                        查看
+                      </button>
+                      <button class="btn sm ghost" onClick={() => void renameGroupDialog(g)}>重命名</button>
+                      <button class="btn sm ghost" onClick={() => void removeBookmarkGroup(g.id)}>删除</button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+            <div class="row">
+              <button class="btn ghost" onClick={() => setShowGroups(false)}>关闭</button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {groupPickerPid != null ? (
+        <div class="mask" onClick={(e) => e.target === e.currentTarget && setGroupPickerPid(null)}>
+          <div class="modal" style="width:min(420px,92vw)">
+            <h3>把作品加入分组</h3>
+            <p>PID {groupPickerPid} · 勾选或取消勾选立即生效，可同时加入多个分组。</p>
+            {bookmarkGroups.length === 0 ? (
+              <div class="mute-empty">还没有分组，请先关闭本窗口，在「管理分组」里创建。</div>
+            ) : (
+              <div class="mute-list">
+                {bookmarkGroups.map((g) => {
+                  const has = g.pids.includes(groupPickerPid);
+                  return (
+                    <div class="mute-item" key={g.id}>
+                      <span
+                        class={`switch ${has ? 'on' : ''}`}
+                        onClick={() => void togglePidInGroup(g, groupPickerPid)}
+                        title={has ? '点击移出该分组' : '点击加入该分组'}
+                      />
+                      <span class="mute-pattern">{g.name}</span>
+                      <span class="mute-id">{g.pids.length}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            <div class="row">
+              <button class="btn ghost" onClick={() => setGroupPickerPid(null)}>关闭</button>
             </div>
           </div>
         </div>
@@ -1775,6 +2040,241 @@ export function App() {
       {toast ? <div class={`toast ${toast.level === 'error' ? 'err' : toast.level === 'warn' ? 'warn' : ''}`}>{toast.message}</div> : null}
     </div>
   );
+
+  async function loadBookmarkMetaFor(key: string): Promise<void> {
+    if (!key.startsWith('bookmarks:')) {
+      bookmarkMirrorRef.current = null;
+      setBookmarkMirrorState(null);
+      bookmarkGroupsRef.current = [];
+      setBookmarkGroupsState([]);
+      return;
+    }
+    const uid = Number(key.slice('bookmarks:'.length));
+    if (!Number.isFinite(uid) || uid <= 0) return;
+    const m = await getBookmarkMirror(uid);
+    bookmarkMirrorRef.current = m;
+    setBookmarkMirrorState(m);
+    const groups = await loadBookmarkGroups(uid);
+    bookmarkGroupsRef.current = groups;
+    setBookmarkGroupsState(groups);
+  }
+
+  async function applyBookmarkScope(): Promise<void> {
+    const w = workerRef.current;
+    if (!w) return;
+    const key = activeKeyRef.current;
+    const m = bookmarkMirrorRef.current;
+    if (!key || !key.startsWith('bookmarks:') || !m) {
+      await w.setBookmarkScope(null);
+      return;
+    }
+    const groups = bookmarkGroupsRef.current;
+    const gid = bookmarkGroupIdRef.current;
+    const activeGroup = gid ? groups.find((g) => g.id === gid) : undefined;
+    const mode = bookmarkGroupModeRef.current;
+    const scope: BookmarkScope = {
+      visibility: bookmarkVisRef.current,
+      groupMode: mode === 'group' && activeGroup ? 'group' : mode === 'ungrouped' ? 'ungrouped' : 'all',
+      removedPids: m.removedPids,
+      privatePids: m.privatePids,
+      groupPids: activeGroup?.pids ?? [],
+      allGroupedPids: allGroupedPids(groups),
+    };
+    await w.setBookmarkScope(scope);
+  }
+
+  async function refreshBookmarkView(): Promise<void> {
+    await loadBookmarkMetaFor(activeKeyRef.current ?? '');
+    await applyBookmarkScope();
+    await runQuery(filterRef.current);
+  }
+
+  function changeBookmarkVis(v: BookmarkVisibility): void {
+    bookmarkVisRef.current = v;
+    setBookmarkVisState(v);
+    void (async () => {
+      await applyBookmarkScope();
+      await runQuery(filterRef.current);
+    })();
+  }
+
+  function changeBookmarkGroup(mode: BookmarkGroupMode, gid: string | null = null): void {
+    bookmarkGroupModeRef.current = mode;
+    bookmarkGroupIdRef.current = gid;
+    setBookmarkGroupModeState(mode);
+    setBookmarkGroupIdState(gid);
+    void (async () => {
+      await applyBookmarkScope();
+      await runQuery(filterRef.current);
+    })();
+  }
+
+  async function openBookmarks(): Promise<void> {
+    let uid = auth.userId;
+    let uname = auth.userName;
+    if (!uid && auth.authorized) {
+      const res = await send<AuthState>({ type: 'hr:get-auth' });
+      if (res.ok && res.data) {
+        setAuth(res.data);
+        uid = res.data.userId;
+        uname = res.data.userName;
+      }
+    }
+    if (!uid) {
+      // 未授权/已退出：优先打开本地已有收藏夹集合；没有集合则回退到最近同步过的镜像。
+      const existing = collections.find((c) => c.kind === 'bookmarks');
+      if (existing) {
+        setActiveRef({ kind: 'bookmarks', id: existing.id, label: existing.label });
+        await loadCollection(existing.key);
+        return;
+      }
+      const mirrors = await loadBookmarkMirrors();
+      const latest = Object.values(mirrors.byUser)
+        .filter((m) => m.lastTopSyncedAt > 0 || m.lastFullReconciledAt > 0 || m.userName)
+        .sort((a, b) => Math.max(b.lastTopSyncedAt, b.lastFullReconciledAt) - Math.max(a.lastTopSyncedAt, a.lastFullReconciledAt))[0];
+      if (latest) {
+        const key = bookmarkCollectionKey(latest.userId);
+        const label = latest.userName ? `我的收藏夹 (${latest.userName})` : '我的收藏夹';
+        const cols = await getCollections();
+        if (!cols.some((c) => c.key === key)) {
+          await putCollection({ key, kind: 'bookmarks', id: String(latest.userId), label, count: 0, engines: ['app'], updatedAt: Date.now() });
+          await refreshCollections();
+        }
+        setActiveRef({ kind: 'bookmarks', id: String(latest.userId), label });
+        await loadCollection(key);
+        return;
+      }
+      showToast('warn', '请先授权引擎 B，再打开并同步我的收藏夹');
+      setShowAuth(true);
+      return;
+    }
+    const key = bookmarkCollectionKey(uid);
+    await ensureBookmarkMirror(Number(uid), uname);
+    const cols = await getCollections();
+    const label = uname ? `我的收藏夹 (${uname})` : '我的收藏夹';
+    if (!cols.some((c) => c.key === key)) {
+      await putCollection({
+        key,
+        kind: 'bookmarks',
+        id: String(uid),
+        label,
+        count: 0,
+        engines: ['app'],
+        updatedAt: Date.now(),
+      });
+      await refreshCollections();
+    }
+    setActiveRef({ kind: 'bookmarks', id: String(uid), label });
+    await loadCollection(key);
+  }
+
+  async function syncBookmarks(action: SyncAction): Promise<void> {
+    if (!auth.authorized) {
+      setShowAuth(true);
+      return;
+    }
+    if (!activeRef || activeRef.kind !== 'bookmarks') return;
+    await startTask(activeRef, 'app', action);
+    await refreshBookmarkView();
+  }
+
+  async function toggleIncludePrivate(): Promise<void> {
+    const m = bookmarkMirrorRef.current;
+    if (!m) return;
+    const next = { ...m, includePrivate: !m.includePrivate };
+    await saveBookmarkMirror(next);
+    bookmarkMirrorRef.current = next;
+    setBookmarkMirrorState(next);
+    if (!next.includePrivate && bookmarkVisRef.current === 'private') {
+      changeBookmarkVis('all');
+    } else {
+      await applyBookmarkScope();
+      await runQuery(filterRef.current);
+    }
+  }
+
+  async function addBookmarkGroup(): Promise<void> {
+    const m = bookmarkMirrorRef.current;
+    if (!m) return;
+    const name = groupName.trim();
+    if (!name) {
+      showToast('warn', '请输入分组名称');
+      return;
+    }
+    try {
+      const groups = await createBookmarkGroup(m.userId, name);
+      bookmarkGroupsRef.current = groups;
+      setBookmarkGroupsState(groups);
+      setGroupName('');
+      showToast('info', `已创建分组「${name}」`);
+    } catch (err) {
+      showToast('error', `创建分组失败：${(err as Error).message}`);
+    }
+  }
+
+  async function removeBookmarkGroup(id: string): Promise<void> {
+    const m = bookmarkMirrorRef.current;
+    if (!m) return;
+    const groups = await deleteBookmarkGroup(m.userId, id);
+    bookmarkGroupsRef.current = groups;
+    setBookmarkGroupsState(groups);
+    if (bookmarkGroupIdRef.current === id) {
+      changeBookmarkGroup('all', null);
+    } else {
+      await applyBookmarkScope();
+      await runQuery(filterRef.current);
+    }
+  }
+
+  async function renameGroupDialog(g: BookmarkGroup): Promise<void> {
+    const m = bookmarkMirrorRef.current;
+    if (!m) return;
+    const name = window.prompt('分组名称', g.name)?.trim();
+    if (!name || name === g.name) return;
+    const groups = await renameBookmarkGroup(m.userId, g.id, name);
+    bookmarkGroupsRef.current = groups;
+    setBookmarkGroupsState(groups);
+  }
+
+  async function assignPidsToGroup(groupId: string, pids: number[], add: boolean): Promise<void> {
+    const m = bookmarkMirrorRef.current;
+    if (!m) return;
+    const groups = await setBookmarkGroupMembership(m.userId, groupId, pids, add);
+    bookmarkGroupsRef.current = groups;
+    setBookmarkGroupsState(groups);
+    await applyBookmarkScope();
+    await runQuery(filterRef.current);
+  }
+
+  async function togglePidInGroup(g: BookmarkGroup, pid: number): Promise<void> {
+    await assignPidsToGroup(g.id, [pid], !g.pids.includes(pid));
+  }
+
+  async function batchAssign(groupId: string): Promise<void> {
+    if (batchSelected.size === 0) return;
+    const count = batchSelected.size;
+    await assignPidsToGroup(groupId, [...batchSelected], true);
+    setBatchSelected(new Set());
+    showToast('info', `已把 ${count} 件作品加入分组`);
+  }
+
+  async function batchRemoveCurrent(): Promise<void> {
+    const gid = bookmarkGroupIdRef.current;
+    if (!gid || batchSelected.size === 0) return;
+    const count = batchSelected.size;
+    await assignPidsToGroup(gid, [...batchSelected], false);
+    setBatchSelected(new Set());
+    showToast('info', `已把 ${count} 件作品移出当前分组`);
+  }
+
+  function toggleBatchPid(pid: number): void {
+    setBatchSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(pid)) next.delete(pid);
+      else next.add(pid);
+      return next;
+    });
+  }
 
   function fillHistoryItem(item: SearchHistoryItem): void {
     setAddKind(item.kind);
@@ -2329,9 +2829,10 @@ function DetailModal(props: {
   onClose: () => void;
   onBookmark: () => void;
   onBlock: () => void;
+  onGroup?: () => void;
   unenriched?: boolean;
 }) {
-  const { row, folded, onClose, onBookmark, onBlock, unenriched } = props;
+  const { row, folded, onClose, onBookmark, onBlock, onGroup, unenriched } = props;
   const src = upgradeThumb(row.thumbUrl);
   return (
     <div class="mask" onClick={(e) => e.target === e.currentTarget && onClose()}>
@@ -2364,6 +2865,11 @@ function DetailModal(props: {
             <button class="btn" onClick={onBookmark}>
               {row.bookmarked ? '取消收藏' : '收藏'}
             </button>
+            {onGroup ? (
+              <button class="btn" onClick={onGroup}>
+                📁 分组
+              </button>
+            ) : null}
             <button class="btn danger" onClick={onBlock}>
               拉黑画师
             </button>

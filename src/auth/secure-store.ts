@@ -12,6 +12,8 @@ export interface StoredTokens {
   refreshToken: string;
   expiresAt: number;
   userId?: string;
+  userName?: string;
+  userAccount?: string;
   source: 'oauth' | 'manual';
 }
 

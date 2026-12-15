@@ -62,7 +62,7 @@ interface TokenResponse {
     access_token: string;
     refresh_token: string;
     expires_in: number;
-    user?: { id: string };
+    user?: { id: string; name?: string; account?: string };
   };
   has_error?: boolean;
   errors?: unknown;
@@ -92,6 +92,8 @@ export async function exchangeAuthCode(code: string, codeVerifier: string): Prom
     refreshToken: r.refresh_token,
     expiresAt: Date.now() + (r.expires_in ?? 3600) * 1000,
     userId: r.user?.id,
+    userName: r.user?.name,
+    userAccount: r.user?.account,
     source: 'oauth',
   };
 }
@@ -116,6 +118,8 @@ export async function refreshAccessToken(refreshToken: string): Promise<StoredTo
     refreshToken: r.refresh_token ?? refreshToken,
     expiresAt: Date.now() + (r.expires_in ?? 3600) * 1000,
     userId: r.user?.id,
+    userName: r.user?.name,
+    userAccount: r.user?.account,
     source: 'oauth',
   };
 }
@@ -128,6 +132,9 @@ export async function getValidTokens(forceRefresh = false): Promise<StoredTokens
   try {
     const refreshed = await refreshAccessToken(tokens.refreshToken);
     refreshed.source = tokens.source;
+    refreshed.userId = refreshed.userId ?? tokens.userId;
+    refreshed.userName = refreshed.userName ?? tokens.userName;
+    refreshed.userAccount = refreshed.userAccount ?? tokens.userAccount;
     await saveTokens(refreshed);
     return refreshed;
   } catch (err) {
@@ -240,6 +247,26 @@ export class PixivAppClient {
       offset: String(params.offset ?? 0),
     });
     return this.call<AppSearchResponse>(`https://app-api.pixiv.net/v1/user/illusts?${q.toString()}`, {}, params.signal);
+  }
+
+  /** 当前用户的收藏列表（keyset 游标：max_bookmark_id，按收藏时间降序，无 5000 条 offset 上限） */
+  public bookmarksIllust(params: {
+    userId: string | number;
+    restrict: 'public' | 'private';
+    maxBookmarkId?: string | null;
+    signal?: AbortSignal;
+  }): Promise<AppSearchResponse> {
+    const q = new URLSearchParams({
+      user_id: String(params.userId),
+      restrict: params.restrict,
+      filter: 'for_android',
+    });
+    if (params.maxBookmarkId) q.set('max_bookmark_id', params.maxBookmarkId);
+    return this.call<AppSearchResponse>(
+      `https://app-api.pixiv.net/v1/user/bookmarks/illust?${q.toString()}`,
+      {},
+      params.signal,
+    );
   }
 
   public illustDetail(id: number): Promise<{ illust: AppIllust }> {

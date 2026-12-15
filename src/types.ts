@@ -7,7 +7,7 @@ export type EngineKind = 'web' | 'app';
 export type EngineBMode = 'full' | 'essence';
 /** 引擎 B 的同步动作：smart=顶部追新+底部深挖，top=仅追新，backfill=仅深挖，full=从头重扫 */
 export type SyncAction = 'smart' | 'top' | 'backfill' | 'full';
-export type CollectionKind = 'tag' | 'artist';
+export type CollectionKind = 'tag' | 'artist' | 'bookmarks';
 
 /** 建库搜索的匹配范围（对齐 Pixiv 搜索框的三档） */
 export type SearchTarget = 'partial' | 'exact' | 'title_caption';
@@ -32,12 +32,18 @@ export function collectionKeyOf(c: CollectionRef): string {
   return base;
 }
 
+/** 收藏夹镜像集合 key：bookmarks:<userId> */
+export function bookmarkCollectionKey(userId: string | number): string {
+  return `bookmarks:${String(userId)}`;
+}
+
 export function parseCollectionKey(key: string): CollectionRef | null {
   const i = key.indexOf(':');
   if (i <= 0) return null;
   const kind = key.slice(0, i);
-  if (kind !== 'tag' && kind !== 'artist') return null;
+  if (kind !== 'tag' && kind !== 'artist' && kind !== 'bookmarks') return null;
   let id = key.slice(i + 1);
+  if (kind === 'bookmarks') return { kind, id, label: '我的收藏夹' };
   let searchTarget: SearchTarget | undefined;
   if (kind === 'tag') {
     for (const t of ['exact', 'title_caption'] as const) {
@@ -50,6 +56,63 @@ export function parseCollectionKey(key: string): CollectionRef | null {
     }
   }
   return { kind, id, label: id, searchTarget };
+}
+
+/** 收藏夹镜像：单个流的翻页游标 */
+export interface BookmarkStreamState {
+  /** 下一页的 max_bookmark_id；null 表示从头或已无下一页 */
+  cursor: string | null;
+  /** 是否已完整触底 */
+  exhausted: boolean;
+  /** 上次顶部前 20 个可见 PID（用于追新判定/展示） */
+  headAnchorPids: number[];
+}
+
+/** 收藏夹镜像元数据（存 meta.bookmarkMirrors，按账号 userId 索引） */
+export interface BookmarkMirrorState {
+  userId: number;
+  userName?: string;
+  includePrivate: boolean;
+  publicStream: BookmarkStreamState;
+  privateStream: BookmarkStreamState;
+  /** 当前确认为私密收藏的 PID */
+  privatePids: number[];
+  /** 已在 Pixiv 取消收藏、等待完整对账物理清理的 PID（Worker 实时屏蔽） */
+  removedPids: number[];
+  lastTopSyncedAt: number;
+  lastFullReconciledAt: number;
+}
+
+export interface BookmarkMirrorsStore {
+  version: 1;
+  byUser: Record<string, BookmarkMirrorState>;
+}
+
+/** 自定义分组（显式 PID 列表，多对多；存 meta.bookmarkGroups，按账号隔离） */
+export interface BookmarkGroup {
+  id: string;
+  name: string;
+  pids: number[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface BookmarkGroupsStore {
+  version: 1;
+  byUser: Record<string, BookmarkGroup[]>;
+}
+
+export type BookmarkVisibility = 'all' | 'public' | 'private';
+export type BookmarkGroupMode = 'all' | 'ungrouped' | 'group';
+
+/** 收藏夹视图的本地 scope（Worker 只在查询期转成行位图，不改快照格式） */
+export interface BookmarkScope {
+  visibility: BookmarkVisibility;
+  groupMode: BookmarkGroupMode;
+  removedPids: number[];
+  privatePids: number[];
+  groupPids?: number[];
+  allGroupedPids?: number[];
 }
 
 /** 本地观看历史：同一 PID 覆盖写入，viewedAt 取最近一次观看时间（UTC 毫秒）。 */
@@ -198,6 +261,10 @@ export interface TaskCheckpoint {
   requests?: number;
   /** 引擎 A 第一页返回的总数，供 UI 估算详情补全耗时 */
   totalHint?: number;
+  /** 收藏夹镜像：当前正在扫描的流 */
+  activeStream?: 'public' | 'private';
+  /** 收藏夹镜像：当前页的 max_bookmark_id 游标（仅展示/断点参考） */
+  streamCursor?: string | null;
 }
 
 export interface CollectionMeta {
@@ -303,6 +370,9 @@ export interface AuthState {
   tokenHint: string;
   expiresAt: number;
   source: 'oauth' | 'manual' | null;
+  /** 当前授权账号（旧 token 首次读取时会刷新回填） */
+  userId?: string;
+  userName?: string;
 }
 
 export interface OAuthStatus {
@@ -358,6 +428,7 @@ export type HrEvent =
   | { type: 'hr:task-update'; task: TaskCheckpoint }
   | { type: 'hr:collection-update'; collection: CollectionMeta }
   | { type: 'hr:auth-update'; auth: AuthState }
+  | { type: 'hr:bookmark-mirror-update'; userId: number }
   | { type: 'hr:oauth-status'; status: OAuthStatus }
   | { type: 'hr:toast'; level: 'info' | 'warn' | 'error'; message: string };
 

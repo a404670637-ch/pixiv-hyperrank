@@ -71,7 +71,7 @@ export function parseNextOffset(nextUrl: string | null | undefined): number | nu
 // 重试：只有真正像限流的错误才惩罚限流器，5xx/超时/断网不惩罚
 // ---------------------------------------------------------------------------
 
-async function withRetry<T>(ctx: EngineContext, label: string, fn: () => Promise<T>): Promise<T> {
+export async function withRetry<T>(ctx: EngineContext, label: string, fn: () => Promise<T>): Promise<T> {
   const networkDelays = [2_000, 5_000, 12_000, 25_000, 60_000];
   let attempt = 0;
 

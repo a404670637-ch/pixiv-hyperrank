@@ -7,6 +7,7 @@ import { QueryWorkerClient } from '../worker/worker-client';
 import { AdaptiveRateLimiter } from '../net/rate-limiter';
 import { runWebEngine } from '../net/engines/web-engine';
 import { runAppEngine } from '../net/engines/app-engine';
+import { runBookmarkEngine } from '../net/engines/bookmark-engine';
 import { BudgetExhaustedError, TaskAbortError, type EngineContext } from '../net/engines/types';
 import { AiHeuristic } from '../net/normalize';
 import { AuthRequiredError } from '../net/pixiv-app';
@@ -170,12 +171,17 @@ export class TaskRunner {
             throw new BudgetExhaustedError(maxRequests);
           }
         },
+        hasPids: (ids) => this.worker!.hasPids(ids),
+        allPids: () => this.worker!.allPids(),
       };
 
+      const ref = { kind: task.kind, id: task.id, label: task.label };
       const result =
-        task.engine === 'app'
-          ? await runAppEngine({ kind: task.kind, id: task.id, label: task.label }, ctx)
-          : await runWebEngine({ kind: task.kind, id: task.id, label: task.label }, ctx);
+        task.kind === 'bookmarks'
+          ? await runBookmarkEngine(ref, ctx)
+          : task.engine === 'app'
+            ? await runAppEngine(ref, ctx)
+            : await runWebEngine(ref, ctx);
 
       engineFinished = true;
       if (result.limitReached) {
