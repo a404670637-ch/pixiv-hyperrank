@@ -672,13 +672,30 @@ export function App() {
               <span class="count">{task?.status ?? '—'}</span>
             </div>
 
-            <div class="seg">
-              <button class={engineChoice === 'web' ? 'on' : ''} onClick={() => setEngineChoice('web')}>
-                A · Web（免授权预览）
+            <div class="seg engine" role="group" aria-label="选择建库引擎">
+              <button
+                class={engineChoice === 'web' ? 'on' : ''}
+                title="引擎 A · Web（免授权预览）"
+                aria-label="引擎 A · Web（免授权预览）"
+                aria-pressed={engineChoice === 'web'}
+                onClick={() => setEngineChoice('web')}
+              >
+                A · 免授权预览
               </button>
-              <button class={engineChoice === 'app' ? 'on' : ''} onClick={() => setEngineChoice('app')}>
-                B · App（高速全量）
+              <button
+                class={engineChoice === 'app' ? 'on' : ''}
+                title="引擎 B · App（高速全量）"
+                aria-label="引擎 B · App（高速全量）"
+                aria-pressed={engineChoice === 'app'}
+                onClick={() => setEngineChoice('app')}
+              >
+                B · 高速全量
               </button>
+            </div>
+            <div class="engine-hint">
+              当前：{engineChoice === 'app'
+                ? '引擎 B · App（高速全量），每页自带精确收藏数'
+                : '引擎 A · Web（免授权预览），无需授权'}
             </div>
 
             {engineChoice === 'app' ? (

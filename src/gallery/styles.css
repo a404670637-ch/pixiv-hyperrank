@@ -119,6 +119,36 @@ button, input, select { font: inherit; color: inherit; }
 .seg button.on { background: var(--panel-2); color: var(--text); box-shadow: inset 0 0 0 1px var(--line-strong); }
 .seg button:disabled { opacity: 0.4; cursor: not-allowed; }
 
+/* 引擎 A/B 切换：侧栏较窄，按钮用短文案 + 单行自适应；完整名称在 title/下方说明 */
+.seg.engine {
+  display: flex;
+  width: 100%;
+  max-width: 340px;
+  box-sizing: border-box;
+}
+.seg.engine button {
+  flex: 1 1 0;
+  min-width: 0;
+  height: auto;
+  min-height: 28px;
+  padding: 4px 6px;
+  font-size: 12px;
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.seg.engine button.on { font-weight: 600; }
+.engine-hint {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--muted);
+  margin-top: 2px;
+}
+
 /* ---------------------------------------------------------------- layout */
 .body { flex: 1 1 auto; min-height: 0; display: flex; }
 
@@ -367,6 +397,7 @@ button, input, select { font: inherit; color: inherit; }
 
 @media (max-width: 980px) {
   .sidebar { width: 260px; }
+  .seg.engine button { font-size: 11px; padding: 4px 4px; }
   .detail { grid-template-columns: 1fr; }
 }
 

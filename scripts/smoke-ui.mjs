@@ -230,7 +230,11 @@ try {
       btn?.click();
       await new Promise((r) => setTimeout(r, 1000));
       const panel = document.querySelector('.history-panel');
+      const engineBtns = [...document.querySelectorAll('.seg.engine button')];
       return JSON.stringify({
+        engineBtns: engineBtns.length,
+        engineLabels: engineBtns.map((b) => b.textContent),
+        engineOverflow: engineBtns.some((b) => b.scrollWidth > b.clientWidth + 1 || b.scrollHeight > b.clientHeight + 1),
         cards: before,
         bodyHasDemo: document.body.innerText.includes('Demo'),
         hittest: document.body.innerText.includes('550'),
@@ -257,9 +261,35 @@ try {
   console.log('[stats]', stats.result.value);
   console.log('[exceptions]', errs.length ? errs.join(' | ') : 'none');
 
+  // 窄屏断点（980px）下侧栏 260px，仍不能溢出
+  await page.send('Emulation.setDeviceMetricsOverride', { width: 900, height: 900, deviceScaleFactor: 1, mobile: false });
+  await sleep(400);
+  const narrow = await page.send('Runtime.evaluate', {
+    expression: `JSON.stringify((() => {
+      const btns = [...document.querySelectorAll('.seg.engine button')];
+      return { count: btns.length, overflow: btns.some((b) => b.scrollWidth > b.clientWidth + 1 || b.scrollHeight > b.clientHeight + 1), width: document.querySelector('.sidebar')?.clientWidth ?? 0 };
+    })())`,
+    returnByValue: true,
+  });
+  console.log('[narrow]', narrow.result.value);
   const parsed = JSON.parse(check.result.value);
   const walVisible = String(parsed.firstTitle).startsWith('增量作品');
-  const ok = parsed.cards > 5 && parsed.bodyHasDemo && parsed.hittest && walVisible && parsed.hasLimitUi && parsed.hasUnenriched && parsed.hasHistory && parsed.historyCards >= 4 && parsed.historyJustNow && errs.length === 0;
+  const narrowParsed = JSON.parse(narrow.result.value);
+  const ok =
+    parsed.cards > 5 &&
+    parsed.bodyHasDemo &&
+    parsed.hittest &&
+    walVisible &&
+    parsed.hasLimitUi &&
+    parsed.hasUnenriched &&
+    parsed.hasHistory &&
+    parsed.historyCards >= 4 &&
+    parsed.historyJustNow &&
+    parsed.engineBtns === 2 &&
+    !parsed.engineOverflow &&
+    narrowParsed.count === 2 &&
+    !narrowParsed.overflow &&
+    errs.length === 0;
   console.log('[wal-visible]', walVisible, '| [history]', parsed.hasHistory, parsed.historyCards);
   console.log(ok ? '\nUI 冒烟通过' : '\nUI 冒烟失败');
   process.exitCode = ok ? 0 : 1;
