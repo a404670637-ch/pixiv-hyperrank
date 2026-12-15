@@ -21,6 +21,8 @@ export interface QueryFilter {
   includeTagGroups?: number[][];
   excludeTagGroups?: number[][];
   blockedUserIds?: Set<number>;
+  /** 全局标签屏蔽的行位图（由 Worker 缓存，查询期只做按位检查） */
+  globalExcludeBits?: Uint32Array;
   sortMode: SortMode;
   maxPerArtist?: number;
   bayesianPriorC?: number;
@@ -483,6 +485,7 @@ export class ColumnarEngine {
     const orient = filter.orientation ?? 'all';
     const singleOnly = !!filter.singlePageOnly;
     const blockedUsers = filter.blockedUserIds && filter.blockedUserIds.size > 0 ? filter.blockedUserIds : null;
+    const globalExclude = filter.globalExcludeBits && filter.globalExcludeBits.length > 0 ? filter.globalExcludeBits : null;
 
     // 4. 紧凑循环过滤（无对象分配）
     let matchCount = 0;
@@ -490,6 +493,10 @@ export class ColumnarEngine {
     for (let r = 0; r < n; r++) {
       if (hasInclude && (this.includeBits[r >>> 5] & (1 << (r & 31))) === 0) continue;
       if (hasExclude && (this.excludeBits[r >>> 5] & (1 << (r & 31))) !== 0) continue;
+      if (globalExclude) {
+        const word = r >>> 5;
+        if (word < globalExclude.length && (globalExclude[word] & (1 << (r & 31))) !== 0) continue;
+      }
 
       const f = this.flags[r];
       if ((f & forbiddenMask) !== 0) continue;

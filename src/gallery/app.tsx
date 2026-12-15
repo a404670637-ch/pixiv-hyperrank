@@ -1,11 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { QueryWorkerClient } from '../worker/worker-client';
 import type { WorkerStats } from '../worker/query.worker';
-import { getBlockedUsers, getColdRows, getCollections, getSnapshotData, getTask, putColdRows, putCollection, setBlockedUsers } from '../storage/repo';
+import { getColdRows, getCollections, getSnapshotData, getTask, putColdRows, putCollection } from '../storage/repo';
+import {
+  addMuteTagRule,
+  addMuteUserRule,
+  effectiveBlockedUsers,
+  loadMuteRules,
+  muteRuleCount,
+  removeMuteTagRule,
+  removeMuteUserRule,
+  saveMuteRules,
+} from '../storage/mute-rules';
 import {
   DEFAULT_FILTER,
   DEFAULT_SETTINGS,
   collectionKeyOf,
+  emptyMuteRules,
   normalizeSearchQuery,
   type SearchTarget,
   type AuthState,
@@ -16,6 +27,8 @@ import {
   type EngineKind,
   type GalleryFilter,
   type QueryResultLite,
+  type MuteRules,
+  type MuteTagMatchMode,
   type Settings,
   type SyncAction,
   type TaskCheckpoint,
@@ -105,6 +118,13 @@ export function App() {
   const [auth, setAuth] = useState<AuthState>({ authorized: false, tokenHint: '', expiresAt: 0, source: null });
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
   const [blocked, setBlocked] = useState<number[]>([]);
+  const [muteRules, setMuteRulesState] = useState<MuteRules>(emptyMuteRules);
+  const muteRulesRef = useRef<MuteRules>(emptyMuteRules());
+  const [showMute, setShowMute] = useState(false);
+  const [muteTab, setMuteTab] = useState<'tags' | 'users'>('tags');
+  const [muteTagInput, setMuteTagInput] = useState('');
+  const [muteTagMode, setMuteTagMode] = useState<MuteTagMatchMode>('exact');
+  const [muteUserInput, setMuteUserInput] = useState('');
   const [engineChoice, setEngineChoice] = useState<EngineKind>('web');
   const [bMode, setBMode] = useState<EngineBMode>('full');
   const [busy, setBusy] = useState(false);
@@ -187,6 +207,8 @@ export function App() {
         index: snap?.index,
         wal: snap?.wal,
       });
+      // 快照装载/WAL 回放完成后，把全局屏蔽规则交给 Worker 重建位图；之后再查询
+      await w.setMuteRules(muteRulesRef.current);
       setStats(st);
       coldCache.current.clear();
       setCacheVersion((v) => v + 1);
@@ -302,11 +324,11 @@ export function App() {
     let disposed = false;
 
     void (async () => {
-      const [cols, st, authState, blockedIds, tasks] = await Promise.all([
+      const [cols, st, authState, loadedMute, tasks] = await Promise.all([
         getCollections(),
         send<Settings>({ type: 'hr:get-settings' }),
         send<AuthState>({ type: 'hr:get-auth' }),
-        getBlockedUsers(),
+        loadMuteRules(),
         send<TaskCheckpoint[]>({ type: 'hr:get-tasks' }),
       ]);
       if (disposed) return;
@@ -316,8 +338,11 @@ export function App() {
         setEngineChoice(st.data.defaultEngine);
       }
       if (authState.ok && authState.data) setAuth(authState.data);
-      setBlocked(blockedIds);
-      blockedRef.current = blockedIds;
+      muteRulesRef.current = loadedMute;
+      setMuteRulesState(loadedMute);
+      const effectiveBlocked = effectiveBlockedUsers(loadedMute);
+      setBlocked(effectiveBlocked);
+      blockedRef.current = effectiveBlocked;
 
       const p = new URLSearchParams(location.search);
       const kind = p.get('kind') as CollectionKind | null;
@@ -544,11 +569,51 @@ export function App() {
     void runQuery(filter);
   }
 
+  /** 写入全局屏蔽规则并即时刷新当前查询（不重建快照）。 */
+  async function applyMuteRules(next: MuteRules): Promise<void> {
+    const saved = await saveMuteRules(next);
+    muteRulesRef.current = saved;
+    setMuteRulesState(saved);
+    const effective = effectiveBlockedUsers(saved);
+    setBlocked(effective);
+    blockedRef.current = effective;
+    await workerRef.current?.setMuteRules(saved);
+    if (activeKeyRef.current) void runQuery(filterRef.current);
+  }
+
+  async function addMuteTag(): Promise<void> {
+    const value = muteTagInput.trim();
+    if (!value) {
+      showToast('warn', '请输入要屏蔽的标签名或别名');
+      return;
+    }
+    const next = addMuteTagRule(muteRulesRef.current, value, muteTagMode);
+    if (next === muteRulesRef.current) {
+      showToast('info', '这条屏蔽标签规则已经存在');
+      return;
+    }
+    await applyMuteRules(next);
+    setMuteTagInput('');
+  }
+
+  async function addMuteUser(): Promise<void> {
+    const id = Number(muteUserInput.trim());
+    if (!Number.isInteger(id) || id <= 0) {
+      showToast('warn', '画师 ID 必须是正整数');
+      return;
+    }
+    const next = addMuteUserRule(muteRulesRef.current, id);
+    if (next === muteRulesRef.current) {
+      showToast('info', '这个画师已经在拉黑列表里');
+      return;
+    }
+    await applyMuteRules(next);
+    setMuteUserInput('');
+  }
+
   async function blockArtist(row: WorkColdRow): Promise<void> {
-    const next = [...new Set([...blockedRef.current, row.userId])];
-    await setBlockedUsers(next);
-    setBlocked(next);
-    blockedRef.current = next;
+    const next = addMuteUserRule(muteRulesRef.current, row.userId, row.userName);
+    await applyMuteRules(next);
     showToast('info', `已拉黑画师 ${row.userName || row.userId}`);
     setSelectedIndex(null);
   }
@@ -662,6 +727,10 @@ export function App() {
             </div>
             <button class="btn sm ghost" style="margin-top:8px;width:100%" onClick={() => setShowHistory(true)}>
               🕘 浏览历史（保留 1 年）
+            </button>
+            <button class="btn sm ghost" style="width:100%" onClick={() => setShowMute(true)}>
+              🚫 全局屏蔽{muteRuleCount(muteRules) > 0 ? `（${muteRuleCount(muteRules)}）` : ''}
+              {!muteRules.enabled ? ' · 已暂停' : ''}
             </button>
           </section>
 
@@ -1093,7 +1162,13 @@ export function App() {
               <span>热索引</span>
               <b>{stats ? `${(stats.hotBytes / 1024 / 1024).toFixed(1)} MB` : '—'}</b>
             </div>
-            <div class="field"><span>已拉黑画师</span><b>{fmtNum(blocked.length)}</b></div>
+            <div class="field">
+              <span>已拉黑画师</span>
+              <b>
+                {fmtNum(muteRules.users.length)}
+                {!muteRules.enabled && muteRules.users.length > 0 ? '（已暂停）' : ''}
+              </b>
+            </div>
             <div class="row" style="margin-top:2px">
               <button class="btn sm ghost" onClick={() => activeKey && void loadCollection(activeKey)} disabled={!activeKey || busy}>
                 刷新数据
@@ -1182,6 +1257,162 @@ export function App() {
           </div>
         </main>
       </div>
+
+      {showMute ? (
+        <div class="mask" onClick={(e) => e.target === e.currentTarget && setShowMute(false)}>
+          <div class="modal" style="width:min(640px,94vw)">
+            <div class="row" style="align-items:center;gap:8px">
+              <h3 style="margin:0">🚫 全局屏蔽</h3>
+              <div class="top-spacer" />
+              <label class="mute-toggle">
+                <input
+                  type="checkbox"
+                  checked={muteRules.enabled}
+                  onChange={(e) =>
+                    void applyMuteRules({ ...muteRulesRef.current, enabled: (e.target as HTMLInputElement).checked })
+                  }
+                />
+                启用全局屏蔽
+              </label>
+              <button class="btn sm ghost" onClick={() => setShowMute(false)}>
+                关闭
+              </button>
+            </div>
+            <div class="note">
+              跨所有本地集合即时生效，不删除已入库数据，也不影响 Pixiv 官网。标题关键词屏蔽需要额外索引，本轮暂未支持。
+            </div>
+            <div class="seg mute-tabs" role="tablist">
+              <button class={muteTab === 'tags' ? 'on' : ''} onClick={() => setMuteTab('tags')}>
+                屏蔽标签 ({muteRules.tags.length})
+              </button>
+              <button class={muteTab === 'users' ? 'on' : ''} onClick={() => setMuteTab('users')}>
+                拉黑画师 ({muteRules.users.length})
+              </button>
+            </div>
+            {muteTab === 'tags' ? (
+              <>
+                <div class="row">
+                  <input
+                    class="input"
+                    style="flex:1 1 200px"
+                    placeholder="标签名或官方别名，例如：足、黑丝"
+                    value={muteTagInput}
+                    onInput={(e) => setMuteTagInput((e.target as HTMLInputElement).value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void addMuteTag();
+                    }}
+                  />
+                  <select
+                    class="select"
+                    style="flex:0 0 auto"
+                    value={muteTagMode}
+                    onChange={(e) => setMuteTagMode((e.target as HTMLSelectElement).value as MuteTagMatchMode)}
+                  >
+                    <option value="exact">精确（含别名）</option>
+                    <option value="contains">包含（慎用短词）</option>
+                  </select>
+                  <button class="btn primary" onClick={() => void addMuteTag()}>
+                    添加
+                  </button>
+                </div>
+                <div class="note">
+                  精确模式自动匹配官方译名/别名；包含模式会匹配所有含该词的子标签（例如“足”命中裸足、3本足）。
+                </div>
+                <div class="mute-list">
+                  {muteRules.tags.length === 0 ? (
+                    <div class="mute-empty">还没有屏蔽标签</div>
+                  ) : (
+                    muteRules.tags.map((r, i) => (
+                      <div class="mute-item" key={`${r.mode}-${r.pattern}-${i}`}>
+                        <span class="mute-pattern">{r.pattern}</span>
+                        <span class="badge">{r.mode === 'exact' ? '精确' : '包含'}</span>
+                        <button
+                          class="btn sm ghost"
+                          onClick={() => void applyMuteRules(removeMuteTagRule(muteRulesRef.current, i))}
+                        >
+                          移除
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
+                {muteRules.tags.length > 0 ? (
+                  <div class="row">
+                    <button
+                      class="btn sm danger"
+                      onClick={() => {
+                        if (window.confirm('清空全部标签屏蔽？')) {
+                          void applyMuteRules({ ...muteRulesRef.current, tags: [] });
+                        }
+                      }}
+                    >
+                      清空标签屏蔽
+                    </button>
+                  </div>
+                ) : null}
+              </>
+            ) : (
+              <>
+                <div class="row">
+                  <input
+                    class="input"
+                    style="flex:1 1 200px"
+                    placeholder="画师 ID（数字）"
+                    value={muteUserInput}
+                    onInput={(e) => setMuteUserInput((e.target as HTMLInputElement).value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void addMuteUser();
+                    }}
+                  />
+                  <button class="btn primary" onClick={() => void addMuteUser()}>
+                    添加
+                  </button>
+                </div>
+                <div class="note">在画廊卡片/详情点“拉黑画师”也会自动加到这里；这里可以取消拉黑。</div>
+                <div class="mute-list">
+                  {muteRules.users.length === 0 ? (
+                    <div class="mute-empty">还没有拉黑画师</div>
+                  ) : (
+                    muteRules.users.map((u) => (
+                      <div class="mute-item" key={u.userId}>
+                        <a
+                          class="mute-pattern"
+                          href={`https://www.pixiv.net/users/${u.userId}`}
+                          target="_blank"
+                          rel="noopener"
+                        >
+                          {u.userName || `画师 #${u.userId}`}
+                        </a>
+                        <span class="mute-id">ID: {u.userId}</span>
+                        <button
+                          class="btn sm ghost"
+                          onClick={() => void applyMuteRules(removeMuteUserRule(muteRulesRef.current, u.userId))}
+                        >
+                          取消拉黑
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
+                {muteRules.users.length > 0 ? (
+                  <div class="row">
+                    <button
+                      class="btn sm danger"
+                      onClick={() => {
+                        if (window.confirm('清空全部拉黑画师？')) {
+                          void applyMuteRules({ ...muteRulesRef.current, users: [] });
+                        }
+                      }}
+                    >
+                      清空拉黑画师
+                    </button>
+                  </div>
+                ) : null}
+              </>
+            )}
+          </div>
+        </div>
+      ) : null}
 
       {showHistory ? (
         <HistoryPanel

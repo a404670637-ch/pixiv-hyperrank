@@ -60,6 +60,40 @@ export interface ViewHistoryRecord {
   sourceCollectionKey?: string;
 }
 
+/** 全局本地屏蔽规则（跨所有集合生效；不删除已入库数据）。 */
+export type MuteTagMatchMode = 'exact' | 'contains';
+
+export interface MutedTagRule {
+  /** 原始标签名/别名（比较时做 NFKC + 小写） */
+  pattern: string;
+  mode: MuteTagMatchMode;
+  addedAt: number;
+}
+
+/** 预留：标题关键词屏蔽需要额外索引，本轮 UI 不提供。 */
+export interface MutedKeywordRule {
+  keyword: string;
+  addedAt: number;
+}
+
+export interface MutedUserRule {
+  userId: number;
+  userName?: string;
+  addedAt: number;
+}
+
+export interface MuteRules {
+  version: 1;
+  enabled: boolean;
+  tags: MutedTagRule[];
+  keywords: MutedKeywordRule[];
+  users: MutedUserRule[];
+}
+
+export function emptyMuteRules(): MuteRules {
+  return { version: 1, enabled: true, tags: [], keywords: [], users: [] };
+}
+
 /** 单条作品（冷热两用）：热字段进列式引擎，冷字段进 works_cold。 */
 export interface WorkRecord {
   id: number;

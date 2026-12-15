@@ -3,7 +3,8 @@
 
 import { ColumnarEngine } from './columnar-engine';
 import { TagIndex } from './tag-index';
-import { computeFlags, type GalleryFilter, type WorkRecord } from '../types';
+import { computeFlags, emptyMuteRules, type GalleryFilter, type MuteRules, type WorkRecord } from '../types';
+import { tagMatchesMuteRule, workMutedByTagRules } from './mute-match';
 import { decodeWalChunk } from './wal';
 
 export type WorkerOp =
@@ -17,6 +18,7 @@ export type WorkerOp =
   | { id: number; op: 'setBookmarked'; ids: number[]; bookmarked: boolean }
   | { id: number; op: 'clear' }
   | { id: number; op: 'boundary' }
+  | { id: number; op: 'setMuteRules'; rules: MuteRules }
   | { id: number; op: 'fuzzyTags'; query: string; limit?: number };
 
 export interface WorkerStats {
@@ -29,6 +31,53 @@ export interface WorkerStats {
 
 const engine = new ColumnarEngine();
 const tagIndex = new TagIndex();
+
+// 全局本地屏蔽规则（Worker 侧缓存成行位图，查询期零扫描）
+let muteRules: MuteRules = emptyMuteRules();
+let mutedTagBits = new Uint32Array(0);
+let mutedUserIds = new Set<number>();
+let mutedTagCount = 0;
+
+function ensureMuteBits(): void {
+  const words = (engine.capacity + 31) >>> 5;
+  if (mutedTagBits.length < words) {
+    const next = new Uint32Array(words);
+    next.set(mutedTagBits);
+    mutedTagBits = next;
+  }
+}
+
+/** 根据当前规则重建行号位图（load / 规则变化 / 压缩重排后调用）。 */
+function rebuildMute(): void {
+  mutedUserIds = new Set();
+  mutedTagCount = 0;
+  ensureMuteBits();
+  mutedTagBits.fill(0);
+  if (!muteRules.enabled) return;
+  for (const u of muteRules.users) mutedUserIds.add(u.userId);
+  const rules = muteRules.tags;
+  if (rules.length === 0) return;
+  const matched = new Set<number>();
+  for (let id = 0; id < tagIndex.size; id++) {
+    const name = tagIndex.names[id];
+    const aliases = tagIndex.aliasList[id];
+    for (const rule of rules) {
+      if (tagMatchesMuteRule(name, aliases, rule)) {
+        matched.add(id);
+        break;
+      }
+    }
+  }
+  mutedTagCount = matched.size;
+  for (const id of matched) {
+    const list = tagIndex.listOf(id);
+    if (!list) continue;
+    for (let i = 0; i < list.length; i++) {
+      const r = list[i];
+      if (r < engine.capacity) mutedTagBits[r >>> 5] |= 1 << (r & 31);
+    }
+  }
+}
 
 const ctx = self as unknown as {
   onmessage: ((e: MessageEvent) => void) | null;
@@ -85,6 +134,7 @@ function handle(req: WorkerOp): { result: unknown; transfer?: Transferable[] } {
         }
         tagIndex.finalize();
       }
+      rebuildMute();
       return { result: stats() };
     }
     case 'ingest': {
@@ -92,6 +142,7 @@ function handle(req: WorkerOp): { result: unknown; transfer?: Transferable[] } {
       const tagIdsPerWork: number[][] = [];
       const newIds: number[] = [];
       const changedIds: number[] = [];
+      const newTaggedRows: Array<{ row: number; tags: string[]; aliases?: string[][] }> = [];
       for (const w of req.works) {
         const upsert = engine.upsertEx({
           id: w.id,
@@ -117,15 +168,33 @@ function handle(req: WorkerOp): { result: unknown; transfer?: Transferable[] } {
           added++;
           newIds.push(w.id);
           tagIndex.addRow(row, ids);
+          if (muteRules.enabled && muteRules.tags.length > 0) {
+            newTaggedRows.push({ row, tags: w.tags, aliases: w.aliases });
+          }
         } else if (upsert.changed) {
           changedIds.push(w.id);
         }
       }
       tagIndex.finalize();
+      // 增量行：按作品标签名/别名直接匹配规则，避免每次入库全量重建位图
+      if (newTaggedRows.length > 0) {
+        ensureMuteBits();
+        for (const n of newTaggedRows) {
+          if (workMutedByTagRules(n.tags, n.aliases, muteRules.tags)) {
+            const r = n.row;
+            if (r < engine.capacity) mutedTagBits[r >>> 5] |= 1 << (r & 31);
+          }
+        }
+      }
       return { result: { added, newIds, changedIds, total: engine.count, tagCount: tagIndex.size, tagIds: tagIdsPerWork } };
     }
     case 'query': {
       const f = req.filter;
+      ensureMuteBits();
+      const blockedUserIds = new Set(f.blockedUserIds ?? []);
+      if (muteRules.enabled) {
+        for (const u of mutedUserIds) blockedUserIds.add(u);
+      }
       const result = engine.query(
         {
           hideAI: f.hideAI,
@@ -143,7 +212,8 @@ function handle(req: WorkerOp): { result: unknown; transfer?: Transferable[] } {
           excludeTagIds: f.excludeTagIds,
           includeTagGroups: f.includeTagGroups,
           excludeTagGroups: f.excludeTagGroups,
-          blockedUserIds: new Set(f.blockedUserIds ?? []),
+          blockedUserIds,
+          globalExcludeBits: muteRules.enabled && muteRules.tags.length > 0 ? mutedTagBits : undefined,
           sortMode: f.sortMode,
           maxPerArtist: f.maxPerArtist,
         },
@@ -170,6 +240,8 @@ function handle(req: WorkerOp): { result: unknown; transfer?: Transferable[] } {
       if (req.includeIndex && engine.count > 0) {
         const oldToNew = engine.reorderByCreatedAtDesc();
         tagIndex.remapRows(oldToNew);
+        // 物理重排后行号全变，全局屏蔽位图必须重建
+        rebuildMute();
       }
       const snapshot = engine.exportSnapshot();
       const dict = tagIndex.exportDict();
@@ -198,7 +270,13 @@ function handle(req: WorkerOp): { result: unknown; transfer?: Transferable[] } {
     case 'clear': {
       engine.clear();
       tagIndex.clear();
+      rebuildMute();
       return { result: { ok: true } };
+    }
+    case 'setMuteRules': {
+      muteRules = req.rules && req.rules.version === 1 ? req.rules : emptyMuteRules();
+      rebuildMute();
+      return { result: { mutedTags: mutedTagCount, mutedUsers: mutedUserIds.size } };
     }
     case 'fuzzyTags': {
       const tags = tagIndex.fuzzy(req.query, req.limit ?? 200);

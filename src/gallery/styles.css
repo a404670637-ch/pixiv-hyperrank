@@ -149,6 +149,25 @@ button, input, select { font: inherit; color: inherit; }
   margin-top: 2px;
 }
 
+/* 屏蔽管理弹窗里的两栏 Tab：模式与引擎切换相似，但不限制 340px */
+.seg.mute-tabs { display: flex; width: 100%; }
+.seg.mute-tabs button {
+  flex: 1 1 0;
+  min-width: 0;
+  height: auto;
+  min-height: 28px;
+  padding: 4px 6px;
+  font-size: 12px;
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.seg.mute-tabs button.on { font-weight: 600; }
+
 /* ---------------------------------------------------------------- layout */
 .body { flex: 1 1 auto; min-height: 0; display: flex; }
 
@@ -423,3 +442,43 @@ button, input, select { font: inherit; color: inherit; }
 }
 .history-head b { font-size: 15px; }
 .history-panel .grid { flex: 1 1 auto; min-height: 0; }
+
+/* ---------------------------------------------------------------- mute */
+.mute-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.mute-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+.mute-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg-soft);
+}
+.mute-pattern {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-size: 12.5px;
+  text-decoration: none;
+}
+a.mute-pattern:hover { color: var(--accent); }
+.mute-id { color: var(--dim); font-size: 11px; white-space: nowrap; }
+.mute-empty { color: var(--dim); font-size: 12px; padding: 10px 4px; text-align: center; }

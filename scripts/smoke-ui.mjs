@@ -178,6 +178,13 @@ const seedScript = `(async () => {
     cursorDate:'2018-01-01', offset:0, scanned:0, stored:N+WALN, lastTopPid:0, startedAt:nowMs, updatedAt:nowMs,
     message:'已达集合上限 300,000 条（库内 550）', pauseReason:'limit_reached' });
   await new Promise((res, rej) => { tx.oncomplete = res; tx.onerror = () => rej(tx.error); });
+  const mtx = db.transaction('meta', 'readwrite');
+  mtx.objectStore('meta').put({
+    key: 'muteRules',
+    value: { version: 1, enabled: true, tags: [], keywords: [], users: [{ userId: 99999, userName: '测试画师', addedAt: nowMs }] },
+    updatedAt: nowMs,
+  });
+  await new Promise((res, rej) => { mtx.oncomplete = res; mtx.onerror = () => rej(mtx.error); });
   const vtx = db.transaction('view_history', 'readwrite');
   vtx.objectStore('view_history').put({ pid: 900000, viewedAt: nowMs - 5 * 60_000, viewCount: 3, sourceCollectionKey: 'tag:demo' });
   vtx.objectStore('view_history').put({ pid: 900001, viewedAt: nowMs - 26 * 3600_000, viewCount: 1, sourceCollectionKey: 'tag:demo' });
@@ -230,8 +237,42 @@ try {
       btn?.click();
       await new Promise((r) => setTimeout(r, 1000));
       const panel = document.querySelector('.history-panel');
-      const engineBtns = [...document.querySelectorAll('.seg.engine button')];
+      const closeHist = panel ? [...panel.querySelectorAll('button')].find((b) => b.textContent.trim() === '关闭') : null;
+      closeHist?.click();
+      await new Promise((r) => setTimeout(r, 300));
+      const muteBtn = [...document.querySelectorAll('button')].find((b) => b.textContent.includes('全局屏蔽'));
+      muteBtn?.click();
+      await new Promise((r) => setTimeout(r, 500));
+      const muteModal = [...document.querySelectorAll('.modal')].find((m) => m.textContent.includes('全局屏蔽'));
+      const muteText = muteModal ? muteModal.innerText.slice(0, 240) : '';
+      const userTab = muteModal ? [...muteModal.querySelectorAll('button')].find((b) => b.textContent.includes('拉黑画师')) : null;
+      userTab?.click();
+      await new Promise((r) => setTimeout(r, 250));
+      const muteUserText = muteModal ? muteModal.innerText.slice(0, 240) : '';
+      // 通过 UI 添加一条全局屏蔽标签 "even"（种子数据里一半作品带这个标签），验证即时生效
+      const tagTab = muteModal ? [...muteModal.querySelectorAll('button')].find((b) => b.textContent.includes('屏蔽标签')) : null;
+      tagTab?.click();
+      await new Promise((r) => setTimeout(r, 200));
+      const tagInput = muteModal ? muteModal.querySelector('input.input') : null;
+      if (tagInput) {
+        tagInput.value = 'even';
+        tagInput.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      await new Promise((r) => setTimeout(r, 120));
+      const addBtn = muteModal ? [...muteModal.querySelectorAll('button')].find((b) => b.textContent.trim() === '添加') : null;
+      addBtn?.click();
+      await new Promise((r) => setTimeout(r, 700));
+      const closeMute = muteModal ? [...muteModal.querySelectorAll('button')].find((b) => b.textContent.trim() === '关闭') : null;
+      closeMute?.click();
+      await new Promise((r) => setTimeout(r, 500));
+      const hitEl = document.querySelector('.statsbar .stat.accent b');
+      const mutedHits = hitEl ? Number(hitEl.textContent.replace(/[^0-9]/g, '')) : -1;
+      const engineBtns = [...document.querySelectorAll('.sidebar .seg.engine button')];
       return JSON.stringify({
+        hasMute: !!muteModal,
+        muteText,
+        muteUserText,
+        mutedHits,
         engineBtns: engineBtns.length,
         engineLabels: engineBtns.map((b) => b.textContent),
         engineOverflow: engineBtns.some((b) => b.scrollWidth > b.clientWidth + 1 || b.scrollHeight > b.clientHeight + 1),
@@ -266,7 +307,7 @@ try {
   await sleep(400);
   const narrow = await page.send('Runtime.evaluate', {
     expression: `JSON.stringify((() => {
-      const btns = [...document.querySelectorAll('.seg.engine button')];
+      const btns = [...document.querySelectorAll('.sidebar .seg.engine button')];
       return { count: btns.length, overflow: btns.some((b) => b.scrollWidth > b.clientWidth + 1 || b.scrollHeight > b.clientHeight + 1), width: document.querySelector('.sidebar')?.clientWidth ?? 0 };
     })())`,
     returnByValue: true,
@@ -285,12 +326,16 @@ try {
     parsed.hasHistory &&
     parsed.historyCards >= 4 &&
     parsed.historyJustNow &&
+    parsed.hasMute &&
+    parsed.muteUserText.includes('99999') &&
+    parsed.mutedHits > 100 &&
+    parsed.mutedHits < 400 &&
     parsed.engineBtns === 2 &&
     !parsed.engineOverflow &&
     narrowParsed.count === 2 &&
     !narrowParsed.overflow &&
     errs.length === 0;
-  console.log('[wal-visible]', walVisible, '| [history]', parsed.hasHistory, parsed.historyCards);
+  console.log('[wal-visible]', walVisible, '| [history]', parsed.hasHistory, parsed.historyCards, '| [mute]', parsed.hasMute, parsed.mutedHits);
   console.log(ok ? '\nUI 冒烟通过' : '\nUI 冒烟失败');
   process.exitCode = ok ? 0 : 1;
   page.close();
